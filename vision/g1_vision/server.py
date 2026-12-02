@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from .camera import Camera
 from . import wire
-from .geometry import Mount
+from .geometry import FixedMount, Mount, d435_nominal
 from .head import Head
 
 
@@ -42,13 +42,18 @@ class Vision:
 
     def calibrated(self):
         if self.calibration_path is not None and self.calibration_path.exists():
-            return Mount(json.loads(self.calibration_path.read_text()))
+            calibration = json.loads(self.calibration_path.read_text())
+            if self.head is None:
+                return FixedMount(calibration, getattr(self.mount, "nominal_pose", None))
+            return Mount(calibration)
         return self.mount
 
     def aim(self, eye):
         """POST /aim: send the servos toward a setting (as /vision would) and return at once; the head turns while
         the body moves and the capture after it only finishes the turn. Skipped (busy) while a capture holds the bus;
         a head slower than the body is only waited for by that capture's settle, never by this."""
+        if self.head is None:
+            return {"fixed": True}
         if not isinstance(eye, dict) or set(eye) != {"yaw_deg", "pitch_deg"}:
             raise ValueError("aim requires eye {yaw_deg, pitch_deg}")
         if not self.lock.acquire(blocking=False):
@@ -65,6 +70,28 @@ class Vision:
             raise BusyError("camera is busy; retry after the current capture")
         try:
             mount = self.calibrated()
+            if self.head is None:
+                start = time.monotonic()
+                rgb, depth, meta = self.camera.capture(native=native)
+                compact = self.encoding == wire.CODEC and not native
+                return dict(
+                    rgb=wire.encode_rgb(rgb) if compact else pack(rgb),
+                    depth=wire.encode_depth(depth) if compact else pack(depth),
+                    intrinsics=meta["intrinsics"],
+                    link="torso_link",
+                    link_to_camera=mount.pose(None).tolist(),
+                    source_id=self.source,
+                    frame_id=meta["frame_id"],
+                    eye=None,
+                    head_feedback={},
+                    capture=dict(
+                        meta,
+                        monotonic_start_s=start,
+                        monotonic_end_s=time.monotonic(),
+                        setting=eye,
+                        fixed=True,
+                    ),
+                )
             # A setting (POST /vision) means the simulation's view: the servos go where this calibrated mount
             # looks along it, within their range; /head and /calibration/frame stay in servo angles.
             goal = None if eye is None else self.head.clamp(mount.servo(eye))
@@ -108,6 +135,8 @@ class Vision:
             self.lock.release()
 
     def head_request(self, eye=None):
+        if self.head is None:
+            return {"eye": None, "fixed": True}
         if not self.lock.acquire(blocking=False):
             raise BusyError("camera/head is busy")
         try:
@@ -123,7 +152,8 @@ class Vision:
 
     def close(self):
         self.camera.close()
-        self.head.close()
+        if self.head is not None:
+            self.head.close()
 
 
 def handler_for(vision):
@@ -211,12 +241,19 @@ def main():
         json.loads(calibration_path.read_text()) if calibration_path.exists() else {}
     )
     config["camera"]["helper"] = str(root / config["camera"]["helper"])
-    mount = Mount(calibration)
-    head = Head(config["head"])  # Opening does not move or energize either servo.
+    head_cfg = config.get("head")
+    if head_cfg is None:
+        nominal_pose = config.get("fixed_link_to_camera")
+        mount = FixedMount(calibration, d435_nominal() if nominal_pose is None else nominal_pose)
+        head = None
+    else:
+        mount = Mount(calibration)
+        head = Head(head_cfg)  # Opening does not move or energize either servo.
     try:
         camera = Camera(config["camera"])
     except BaseException:
-        head.close()
+        if head is not None:
+            head.close()
         raise
     vision = Vision(camera, head, mount, calibration_path, config.get("encoding", wire.CODEC))
 

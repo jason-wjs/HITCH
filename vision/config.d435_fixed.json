@@ -1,0 +1,12 @@
+{
+  "camera": {
+    "helper": "build/capture_rgbd",
+    "serial": "",
+    "depth_height": 360,
+    "color_width": 1280,
+    "color_height": 720
+  },
+  "head": null,
+  "calibration": "calibration.json",
+  "encoding": "zlib-delta-v1"
+}

@@ -64,6 +64,24 @@ class TerminalProtocolTests(unittest.TestCase):
             self.assertEqual(task.step(*command), final)
             self.assertEqual(task.env.calls, 1)
 
+    def test_ignore_step_budget_continues_past_max_steps_until_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = self.task(directory, success_at=4)
+            task.ignore_step_budget = True
+            command = (np.zeros(29),) * 3
+            for step_num in range(1, 4):
+                res = task.step(*command)
+                self.assertFalse(res["terminal"])
+                self.assertEqual(res["reason"], "running")
+                self.assertEqual(res["exceeded_step_budget"], step_num >= 2)
+            final = task.step(*command)
+            self.assertTrue(final["terminal"])
+            self.assertTrue(final["success"])
+            self.assertTrue(final["genuine"])
+            self.assertTrue(final["exceeded_step_budget"])
+            self.assertEqual(final["reason"], "native_success")
+            self.assertEqual(task.env.calls, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

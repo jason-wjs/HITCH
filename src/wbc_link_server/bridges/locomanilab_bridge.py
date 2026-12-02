@@ -13,7 +13,12 @@ from wbc_link_server.bridges.sim_bridge import MujocoBridge
 
 class Bridge(MujocoBridge):
     def build_scene(self) -> None:
-        self.task = NativeTask(self.args.benchmark_task, self.directory, seed=self.args.seed)
+        self.task = NativeTask(
+            self.args.benchmark_task,
+            self.directory,
+            seed=self.args.seed,
+            ignore_step_budget=getattr(self.args, "ignore_step_budget", False),
+        )
         self.model, self.data, self.initial = self.task.model, self.task.data, self.task.initial
 
     def configure_robot(self) -> None:
@@ -60,6 +65,7 @@ def main() -> None:
     parser.add_argument("--benchmark-task", required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--paused", action="store_true")
+    parser.add_argument("--ignore-step-budget", action="store_true")
     args = parser.parse_args()
     logs.setup("bridge", logs.session_of(args.directory))
     Bridge(args).run()

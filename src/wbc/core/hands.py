@@ -25,7 +25,14 @@ DEX3 = (
     "front of the palm face between the thumb and the fingers. To hold an object between the palms, keep the thumbs in "
     "front of its near face, so the two fingers of each hand lie along its sides."
 )
-PROMPTS = {"rubber": RUBBER, "dex3": DEX3}
+FOREARM = (
+    "Both wrists are bare: no hand, no fingers, no rubber covering and no finger control. A palm position (each hand "
+    "waypoint and palm_xyz) is the inner surface of the bare wrist at the distal end of the forearm, the surface that "
+    "presses an object held between both forearms. In an orientation, normal is the inward surface normal and "
+    "fingers is along the forearm axis toward the wrist end. The bare casing grips with lower friction than rubber, "
+    "so squeeze a held object firmly inward with margin beyond its sides."
+)
+PROMPTS = {"rubber": RUBBER, "dex3": DEX3, "forearm": FOREARM}
 GRIPPING = frozenset({"dex3"})  # hands whose fingers a hand command can close (grip)
 # The stand-still after a finger command, s: Dex3 fingers close in about 0.5 s, open thumb first in
 # 0.7 s. The session holds still at least this long; the agent's execute adds the request's wait_s to it.

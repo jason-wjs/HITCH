@@ -1,4 +1,5 @@
-// D455 capture worker: newline request -> JSON header + packed RGB8 + float32 axial depth.
+// RealSense RGB-D capture worker (D455 1280x800 default, or D435 1280x720):
+// newline request -> JSON header + packed RGB8 + float32 axial depth.
 // Links against librealsense (an RSUSB build works); no Python binding needed.
 #include <librealsense2/rs.hpp>
 #include <iostream>
@@ -9,13 +10,18 @@
 #include <string>
 
 int main(int argc, char** argv) try {
-    if (argc != 3) throw std::runtime_error("capture_rgbd SERIAL DEPTH_HEIGHT");
+    if (argc != 3 && argc != 5)
+        throw std::runtime_error("capture_rgbd SERIAL DEPTH_HEIGHT [COLOR_WIDTH COLOR_HEIGHT]");
     int dh = std::stoi(argv[2]);
     if (dh != 360 && dh != 480) throw std::runtime_error("depth height must be 360 or 480");
+    int cw = argc == 5 ? std::stoi(argv[3]) : 1280;
+    int ch = argc == 5 ? std::stoi(argv[4]) : 800;
+    if (cw <= 0 || ch <= 0 || (cw % 2) != 0 || (ch % 2) != 0)
+        throw std::runtime_error("color width and height must be positive even integers");
     rs2::pipeline pipe;
     rs2::config cfg;
     cfg.enable_device(argv[1]);
-    cfg.enable_stream(RS2_STREAM_COLOR, 1280, 800, RS2_FORMAT_RGB8, 30);
+    cfg.enable_stream(RS2_STREAM_COLOR, cw, ch, RS2_FORMAT_RGB8, 30);
     cfg.enable_stream(RS2_STREAM_DEPTH, 640, dh, RS2_FORMAT_Z16, 30);
     auto profile = pipe.start(cfg);
     for (auto sensor : profile.get_device().query_sensors())
@@ -27,7 +33,7 @@ int main(int argc, char** argv) try {
     else if (intr.model == RS2_DISTORTION_INVERSE_BROWN_CONRADY) distortion = "inverse_brown_conrady";
     else if (intr.model != RS2_DISTORTION_NONE) throw std::runtime_error("unsupported color distortion");
     rs2::align align(RS2_STREAM_COLOR);
-    for (int i=0; i<30; ++i) pipe.wait_for_frames(2000);
+    for (int i=0; i<30; ++i) pipe.wait_for_frames(5000);
     std::string command;
     std::cout << std::setprecision(12);
     while (std::getline(std::cin, command)) {

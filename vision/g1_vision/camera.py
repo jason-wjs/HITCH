@@ -10,8 +10,15 @@ import numpy as np
 
 class Camera:
     def __init__(self, config):
+        self.color_width = int(config.get("color_width", 1280))
+        self.color_height = int(config.get("color_height", 800))
+        if self.color_width <= 0 or self.color_height <= 0 or self.color_width % 2 or self.color_height % 2:
+            raise ValueError("color_width and color_height must be positive even integers")
+        cmd = [config["helper"], config["serial"], str(config.get("depth_height", 360))]
+        if (self.color_width, self.color_height) != (1280, 800):
+            cmd += [str(self.color_width), str(self.color_height)]
         self.process = subprocess.Popen(
-            [config["helper"], config["serial"], str(config.get("depth_height", 360))],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
@@ -47,8 +54,9 @@ class Camera:
                     raise RuntimeError("invalid camera worker header")
             meta = json.loads(header)
             h, w = meta["height"], meta["width"]
-            if (h, w) != ((800, 1280) if native else (400, 640)):
-                raise RuntimeError("unexpected camera worker dimensions")
+            expected = (self.color_height, self.color_width) if native else (self.color_height // 2, self.color_width // 2)
+            if (h, w) != expected:
+                raise RuntimeError(f"unexpected camera worker dimensions {(h, w)}, expected {expected}")
             rgb = (
                 np.frombuffer(self._read(h * w * 3, deadline), np.uint8)
                 .reshape(h, w, 3)

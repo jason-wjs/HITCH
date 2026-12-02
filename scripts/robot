@@ -38,7 +38,7 @@ case "$command" in
     ;;
   vision)
     export PYTHONPATH="$ROOT/vision${PYTHONPATH:+:$PYTHONPATH}"
-    exec "$ROOT/scripts/run" -m g1_vision.server --config "$ROOT/vision/config.json" "$@"
+    exec "$ROOT/scripts/run" -m g1_vision.server --config "${WBC_VISION_CONFIG:-$ROOT/vision/config.json}" "$@"
     ;;
   *) usage ;;
 esac

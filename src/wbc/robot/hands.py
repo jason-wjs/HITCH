@@ -3,9 +3,8 @@
 A hand is chosen per process with ``WBC_HAND`` (default ``rubber``); the simulator, planner, checks and agent of one
 session must agree, so the launcher sets it for all of them. Every hand supplies:
 
-- ``palm``: the planner's end-effector point, the centre of the palm face, in the left wrist-yaw frame (x along the
-  fingers, the left palm facing -y, z up when the palm faces inward); the right hand mirrors y. IK, palm targets and
-  the palm positions the agent reads all refer to this point (site ``{side}_palm``).
+- ``palm``: the planner's contact point in its parent link (x along the arm, the left contact face toward -y,
+  mirrored on the right). IK, targets and observations refer to this site (``{side}_palm``).
 - ``mount(root, side, simulate)``: its visual, planning (group 3, no physics) and contact (group 4) shapes on the
   wrist-yaw link, and, in a simulator model, finger joints held by position actuators. Planning models keep fingers
   fixed at the hold pose, so the 29 body joints stay the model's only hinges.
@@ -41,6 +40,11 @@ DEX3 = G1_ASSETS / "hands" / "dex3_1.xml"
 DEX3_DRIVE = {"kp": 100.0, "kv": 10.0, "armature": 0.1}
 DEX3_FRICTION = HAND_FRICTION  # the Dex3's palm and finger pads are rubber, as the rubber hand's
 DEX3_SURFACE = {"friction": " ".join(map(str, DEX3_FRICTION)), "condim": "4"}
+# The bare wrist (forearm hand): the metal/plastic casing of the wrist and the distal forearm on cardboard grips less
+# than rubber, on the collision shapes that meet a held object.
+BARE_FRICTION = (0.50, 0.008, 0.0001)
+BARE_SURFACE = {"friction": " ".join(map(str, BARE_FRICTION)), "condim": "4", "priority": "1"}
+BARE_CONTACTS = ("wrist_yaw", "wrist_pitch", "elbow_yaw")  # {side}_{part}_collision
 
 
 RELEASE_LAG_S = 0.3  # the fingers open this long after the thumb (Hand.release)
@@ -104,6 +108,20 @@ class Hand:
 
 def _wrist(root: ET.Element, side: str) -> ET.Element:
     return root.find(f".//body[@name='{side}_wrist_yaw_link']")
+
+
+def _mount_forearm(root: ET.Element, side: str, simulate: bool) -> list[ET.Element]:
+    """The bare wrist: no hand on the wrist-yaw link, whose palm site stays there (on the wrist sphere's inner
+    surface, so all seven arm joints move it). In a simulator model, the bare casing of the wrist and the distal
+    forearm grips with BARE_FRICTION."""
+    wrist = _wrist(root, side)
+    wrist.remove(wrist.find(f"geom[@mesh='{side}_rubber_hand']"))
+    for part in RUBBER_CAPSULES:
+        wrist.remove(wrist.find(f"geom[@name='{side}_hand_{part}_collision']"))
+    if simulate:
+        for part in BARE_CONTACTS:
+            root.find(f".//geom[@name='{side}_{part}_collision']").attrib.update(BARE_SURFACE)
+    return []
 
 
 def _mount_rubber(root: ET.Element, side: str) -> list[ET.Element]:
@@ -269,6 +287,8 @@ HANDS = {
     # the finger roots (11 cm). Dex3: the palm plate's face, 1.7 cm out, between the thumb base (ends 7.9 cm along)
     # and the finger roots (11.2 cm).
     "rubber": Hand("rubber", (0.080, -0.010, 0.005), lambda root, side, simulate: _mount_rubber(root, side)),
+    # Bare wrist: the inner surface of the wrist-yaw collision sphere (radius 3.1 cm at 1.1 cm along the link).
+    "forearm": Hand("forearm", (0.011, -0.031, 0.0), _mount_forearm),
     # Its rest pose rolls the wrists 90 degrees (thumbs pointing back) with a little more shoulder roll, which keeps
     # the open hand clear of the legs, pelvis and torso while walking. The ready (home) pose holds the hands in front.
     "dex3": Hand(

@@ -37,6 +37,16 @@ def viewer(target: str) -> bool:
     return options(target).get("viewer", "0") in ("1", "true")
 
 
+def camera(target: str) -> str:
+    """Simulated camera profile: ``d455`` (movable two-axis mount, default) or ``d435`` (fixed built-in G1 D435)."""
+    return options(target).get("camera", "d455")
+
+
+def depth_noise_m(target: str) -> float:
+    """Optional simulated depth-noise scale in metres at 1 m range (default 0.0: clean simulated depth)."""
+    return float(options(target).get("depth_noise_m", "0"))
+
+
 def with_option(target: str, name: str, value) -> str:
     """``target`` with the query option ``name=value`` added."""
     return f"{target}{'&' if '?' in target else '?'}{name}={value}"

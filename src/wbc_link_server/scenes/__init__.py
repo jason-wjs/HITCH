@@ -12,7 +12,7 @@ from __future__ import annotations
 import mujoco
 
 from wbc.robot.model import build_model
-from wbc_link_server.scenes import tabletop_pick
+from wbc_link_server.scenes import box_carry, tabletop_pick
 
 
 def flat(seed=0):
@@ -27,8 +27,18 @@ def build_objects(spec, xml_path=None):
     return model
 
 
-SCENES = {"flat": flat, tabletop_pick.KIND: tabletop_pick.make_scene}  # name -> make_scene
-BUILDERS = {"flat": build_objects, tabletop_pick.KIND: tabletop_pick.build}  # spec kind -> build
+SCENES = {
+    "flat": flat,
+    tabletop_pick.KIND: tabletop_pick.make_scene,
+    box_carry.KIND: box_carry.make_scene,
+    box_carry.LIFT_KIND: box_carry.make_lift_scene,
+}  # name -> make_scene
+BUILDERS = {
+    "flat": build_objects,
+    tabletop_pick.KIND: tabletop_pick.build,
+    box_carry.KIND: box_carry.build,
+    box_carry.LIFT_KIND: box_carry.build,
+}  # spec kind -> build
 
 
 def scene(name: str, seed: int = 0) -> dict:

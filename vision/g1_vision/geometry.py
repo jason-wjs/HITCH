@@ -36,6 +36,27 @@ def nominal(yaw_deg, pitch_deg):
     return mount @ yaw @ pitch @ optical
 
 
+def d435_nominal():
+    """Nominal optical frame (x right, y down, z forward) of Unitree G1's built-in D435 in torso_link."""
+    # Official G1 URDF d435_joint: xyz=[0.0576235, 0.01753, 0.41987], rpy=[0, 0.8307767239493009, 0].
+    pose = transform([0.0576235, 0.01753, 0.41987], 'y', float(np.degrees(0.8307767239493009)))
+    # Camera optical RDF -> mechanical FLU.
+    pose[:3, :3] = pose[:3, :3] @ np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]])
+    return pose
+
+
+class FixedMount:
+    """Static torso-mounted camera (e.g. Unitree G1 built-in D435, no pan/tilt servos)."""
+
+    def __init__(self, calibration, nominal_pose=None):
+        self.base = rigid(calibration.get('base_correction', np.eye(4)))
+        self.camera = rigid(calibration.get('camera_correction', np.eye(4)))
+        self.nominal_pose = rigid(d435_nominal() if nominal_pose is None else nominal_pose)
+
+    def pose(self, eye=None):
+        return self.base @ self.nominal_pose @ self.camera
+
+
 class Mount:
     def __init__(self, calibration):
         self.base = rigid(calibration.get('base_correction', np.eye(4)))

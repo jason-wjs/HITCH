@@ -41,5 +41,16 @@ camera is busy may get `BUSY`.
 | `POST /aim {"eye": {...}}` | start turning the head and return at once |
 | `GET /head`, `POST /head {"eye": {...}}` | read or move the head (servo angles), no image |
 
-A `/vision` frame is 640x400 RGB with depth aligned to it (metres, NaN where missing), plus the intrinsics and the
-camera pose in the torso frame. Images are zlib-delta encoded, lossless.
+A `/vision` frame is 640x400 RGB (D455) or 640x360 RGB (D435 `config.d435_fixed.json`) with depth aligned to it
+(metres, NaN where missing), plus the intrinsics and the camera pose in the torso frame. Images are zlib-delta encoded,
+lossless.
+
+## Built-in fixed D435 mode (no pan/tilt servos)
+
+To use the Unitree G1's built-in RealSense D435 without the external two-axis servo head, start the vision server with
+`vision/config.d435_fixed.json` (sets `head: null`, 1280×720 → 640×360 full-FOV color capture, and nominal G1 URDF
+`d435_link` extrinsics in `torso_link`, overridable via `calibration.json`):
+
+```bash
+WBC_VISION_CONFIG=vision/config.d435_fixed.json scripts/robot vision
+```

@@ -37,9 +37,32 @@ WIDTH, HEIGHT = 640, 400
 HFOV_DEG = 90.0
 FOCAL = (WIDTH / 2) / np.tan(np.radians(HFOV_DEG) / 2)
 FOVY_DEG = float(np.degrees(2 * np.arctan((HEIGHT / 2) / FOCAL)))
+# Unitree G1 built-in Intel RealSense D435 (official URDF d435_joint on torso_link).
+# 1280x720 downsampled 2x -> 640x360 retains D435's full 16:9 field of view (~69.4 deg H x 42.5 deg V).
+D435_POS = np.array([0.0576235, 0.01753, 0.41987])
+D435_PITCH_DEG = float(np.degrees(0.8307767239493009))  # 47.60 deg downward from torso forward
+D435_WIDTH, D435_HEIGHT = 640, 360
+D435_HFOV_DEG = 69.4
+D435_FOCAL = (D435_WIDTH / 2) / np.tan(np.radians(D435_HFOV_DEG) / 2)
+D435_FOVY_DEG = float(np.degrees(2 * np.arctan((D435_HEIGHT / 2) / D435_FOCAL)))
 # MuJoCo camera axes in the camera's frame: image right is -y, image up is +z, the camera looks along +x
 _MUJOCO_AXES = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 OPTICAL_FROM_MUJOCO = np.diag([1.0, -1.0, -1.0])  # optical: x right, y down, z forward
+
+
+def d435_mujoco_in_torso() -> tuple[np.ndarray, np.ndarray]:
+    """(position, rotation) of the fixed built-in D435 MuJoCo camera in torso_link."""
+    rotation = Rotation.from_euler("y", D435_PITCH_DEG, degrees=True).as_matrix() @ _MUJOCO_AXES
+    return D435_POS.copy(), rotation
+
+
+def d435_optical_in_torso() -> np.ndarray:
+    """4x4 pose of the fixed built-in D435 optical frame (x right, y down, z forward) in torso_link."""
+    position, rotation = d435_mujoco_in_torso()
+    pose = np.eye(4)
+    pose[:3, :3] = rotation @ OPTICAL_FROM_MUJOCO
+    pose[:3, 3] = position
+    return pose
 
 
 def servo_angles(eye: Eye) -> tuple[float, float]:

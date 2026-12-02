@@ -32,15 +32,37 @@ from wbc_link_server.sensors.frame_ring import FrameRing
 
 log = logging.getLogger("wbc_link_server.sensors.vision")
 OPTICAL_FROM_MUJOCO = np.diag([1.0, -1.0, -1.0])  # MuJoCo cameras look along -z with +y up
+# The D435i's stereo blind spot at its default resolution: nearer pixels have no depth (NaN), as on the hardware.
+# Conservative empirical close-range cutoff for the fixed G1 D435i setup (matches observed near-range depth dropouts
+# during real crouching runs; datasheet nominal Min-Z for 640x360 depth is 0.15 m, 1280x720 is 0.28 m).
+D435_MIN_DEPTH_M = 0.28
 
 
 class SimCamera:
     timeout = 30.0  # seconds one capture may take
 
-    def __init__(self, directory: Path, width: int = head.WIDTH, height: int = head.HEIGHT, max_depth: float = 5.0):
+    def __init__(
+        self,
+        directory: Path,
+        width: int | None = None,
+        height: int | None = None,
+        max_depth: float = 5.0,
+        *,
+        camera_profile: str = "d455",
+        depth_noise_m: float = 0.0,
+    ):
         self.ring = FrameRing(directory / "camera_frames.npy")
         self.model = mujoco.MjModel.from_xml_path(str(directory / "scene.xml"))
         self.data = mujoco.MjData(self.model)
+        self.camera_profile = camera_profile
+        self.depth_noise_m = float(depth_noise_m)
+        self._rng = np.random.default_rng(435)
+        if camera_profile == "d435":
+            width = width or head.D435_WIDTH
+            height = height or head.D435_HEIGHT
+        else:
+            width = width or head.WIDTH
+            height = height or head.HEIGHT
         self.model.vis.global_.offwidth, self.model.vis.global_.offheight = width, height
         self.model.vis.quality.offsamples = 0
         # MuJoCo stores clipping distances relative to scene extent. Keep the
@@ -50,15 +72,22 @@ class SimCamera:
         self.width, self.height, self.max_depth = width, height, max_depth
         self.directory = directory
         self.renderer = None
-        self.source = "sim-" + uuid.uuid4().hex[:8]
+        self.source = f"sim-{camera_profile}-" + uuid.uuid4().hex[:8]
         camera = self.model.camera("ego")
         self.camera_id = camera.id
         self.link = self.model.body(int(camera.bodyid[0])).name
-        # the head mount moves the camera only where it is mounted: on the torso
-        self.movable = self.link == "torso_link"
+        if camera_profile == "d435":
+            position, rotation = head.d435_mujoco_in_torso()
+            self.model.cam_pos[self.camera_id] = position
+            self.model.cam_quat[self.camera_id] = Rotation.from_matrix(rotation).as_quat(scalar_first=True)
+            self.model.cam_fovy[self.camera_id] = head.D435_FOVY_DEG
+            self.movable = False
+        else:
+            # the head mount moves the camera only where it is mounted: on the torso
+            self.movable = self.link == "torso_link"
         self.fixed_pose = (camera.pos.copy(), camera.quat.copy())
         self.link_to_camera = self._link_to_camera()
-        focal = height / (2 * np.tan(np.deg2rad(float(camera.fovy[0])) / 2))
+        focal = height / (2 * np.tan(np.deg2rad(float(self.model.cam_fovy[self.camera_id])) / 2))
         self.intrinsics = {"fx": focal, "fy": focal, "cx": (width - 1) / 2, "cy": (height - 1) / 2}
 
     def _link_to_camera(self) -> np.ndarray:
@@ -108,7 +137,18 @@ class SimCamera:
         self.renderer.enable_depth_rendering()
         depth = self.renderer.render().astype(np.float32)
         near = m.vis.map.znear * m.stat.extent
+        if self.camera_profile == "d435":
+            near = max(near, D435_MIN_DEPTH_M)
         depth[(depth <= near) | (depth >= self.max_depth) | ~np.isfinite(depth)] = np.nan
+        if self.depth_noise_m > 0:
+            valid = np.isfinite(depth)
+            # Stereo depth noise grows quadratically with range (sigma_z ~ z^2), plus edge flying-pixel holes.
+            sigma = self.depth_noise_m * np.square(np.clip(np.where(valid, depth, 1.0), 0.2, self.max_depth))
+            noisy = depth + self._rng.normal(0.0, sigma).astype(np.float32)
+            gy, gx = np.gradient(np.where(valid, depth, 0.0))
+            edge = np.hypot(gx, gy) > 0.08
+            noisy[~valid | edge | (noisy <= near) | (noisy >= self.max_depth)] = np.nan
+            depth = noisy
         frame = int(sample["frame"])
         return VisionFrame(
             rgb,
@@ -195,9 +235,16 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--endpoint-file", type=Path)
+    parser.add_argument("--camera", choices=("d455", "d435"), default="d455")
+    parser.add_argument("--depth-noise-m", type=float, default=0.0)
     args = parser.parse_args()
     logs.setup("vision", logs.session_of(args.directory))
-    serve(SimCamera(args.directory), args.port, args.endpoint_file, args.host)
+    serve(
+        SimCamera(args.directory, camera_profile=args.camera, depth_noise_m=args.depth_noise_m),
+        args.port,
+        args.endpoint_file,
+        args.host,
+    )
 
 
 if __name__ == "__main__":

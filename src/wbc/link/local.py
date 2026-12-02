@@ -46,12 +46,18 @@ def start_simulator(directory: Path, target: str, timeout: float):
         command.append("--no-vision")
     if targets.viewer(target):
         command.append("--viewer")
+    if targets.camera(target) != "d455":
+        command += ["--camera", targets.camera(target)]
+    if targets.depth_noise_m(target) > 0:
+        command += ["--depth-noise-m", str(targets.depth_noise_m(target))]
     if options.get("checkpoint"):
         command += ["--checkpoint", options["checkpoint"]]
     if scene == "locomanilab":
         if not options.get("task"):
             raise WbcError(ErrorCode.INVALID_REQUEST, "sim://locomanilab requires a task query parameter")
         command += ["--benchmark-task", options["task"]]
+        if options.get("ignore_step_budget") in ("1", "true"):
+            command.append("--ignore-step-budget")
     directory.mkdir(parents=True)
     with (directory / "launcher.log").open("ab") as log:
         process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)

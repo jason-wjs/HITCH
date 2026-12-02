@@ -187,12 +187,15 @@ def make_native_env(env_name: str, directory: Path, *, scene_id=None, scene_seed
 class NativeTask:
     """One native benchmark episode with private scoring and external HITCH PD."""
 
-    def __init__(self, task_id: str, directory: Path, seed: int = 0, episode: int = 0):
+    def __init__(
+        self, task_id: str, directory: Path, seed: int = 0, episode: int = 0, *, ignore_step_budget: bool = False
+    ):
         import robocasa  # noqa: F401
         from locomanilab.runtime.sim_client import apply_task_overrides
 
         self.directory = Path(directory)
         self.task_id, self.seed, self.episode = task_id, seed, episode
+        self.ignore_step_budget = bool(ignore_step_budget)
         table = yaml.safe_load((SOURCES / "LocoManiLab/src/locomanilab/benchmark/tasks.yaml").read_text())
         self.spec = {**table["defaults"], **table["tasks"][task_id]}
         self.overrides = apply_task_overrides(self.spec["env"], self.spec["scene_id"])
@@ -232,6 +235,7 @@ class NativeTask:
             "physics_dt": float(self.model.opt.timestep), "control_freq": CONTROL_FREQ,
             "physics_configuration": "native benchmark", "hitch_original_physics_dt": 0.005,
             "max_steps": self.spec["max_steps"], "genuine_min_steps": self.spec["genuine_min_steps"],
+            "ignore_step_budget": self.ignore_step_budget,
             "scene_seed": self.spec["scene_seed"], "seed": self.seed,
             "reset_jitter": self.spec["reset_jitter"], "reset_object_jitter": self.spec["reset_object_jitter"],
             "jitter_seed": self.spec["jitter_seed"] + self.episode,
@@ -290,7 +294,8 @@ class NativeTask:
         if self._terminal is not None:
             return self._terminal.copy()
         success = bool(self.env._check_success())
-        exhausted = self.steps >= self.spec["max_steps"]
+        exceeded = self.steps >= self.spec["max_steps"]
+        exhausted = exceeded and not getattr(self, "ignore_step_budget", False)
         stages = {name: int(getattr(self.env, name)) for name in
                   ("_walk_stage", "_walk_approach_hold", "_walk_operation_hold", "_approach_stage",
                    "_approach_hold", "_operation_hold", "_routine_stage", "_routine_hold")
@@ -300,7 +305,8 @@ class NativeTask:
             "genuine": success and self.steps >= self.spec["genuine_min_steps"],
             "terminal": success or exhausted,
             "reason": "native_success" if success else "step_budget" if exhausted else "running",
-            "steps": self.steps, "max_steps": self.spec["max_steps"], "stage": stages,
+            "steps": self.steps, "max_steps": self.spec["max_steps"],
+            "exceeded_step_budget": exceeded, "stage": stages,
             "sim_time": float(self.data.time) - self.started_at,
         }
 

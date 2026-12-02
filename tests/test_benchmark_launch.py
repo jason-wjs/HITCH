@@ -77,10 +77,16 @@ class LaunchTests(unittest.TestCase):
             patch("wbc.link.local.subprocess.Popen", return_value=process) as launch,
             patch("wbc.link.local.wait_for_file", side_effect=ready),
         ):
-            start_simulator(directory, "sim://locomanilab?task=ExampleComposite_scene0&seed=2&paused=1", 30)
+            start_simulator(
+                directory,
+                "sim://locomanilab?task=ExampleComposite_scene0&seed=2&paused=0&ignore_step_budget=1",
+                30,
+            )
         command = launch.call_args.args[0]
         self.assertEqual(command[command.index("--benchmark-task") + 1], "ExampleComposite_scene0")
         self.assertEqual(command[command.index("--seed") + 1], "2")
+        self.assertNotIn("--paused", command)
+        self.assertIn("--ignore-step-budget", command)
         self.assertEqual(command[0], sys.executable)
 
 

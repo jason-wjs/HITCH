@@ -200,9 +200,22 @@ def start_camera(stack, args, directory, *, python=None):
     """The camera process on the bridge's MuJoCo scene (unless --no-vision); the vision URL or None."""
     if args.no_vision:
         return None
+    extra = []
+    if getattr(args, "camera", "d455") != "d455":
+        extra += ["--camera", args.camera]
+    if getattr(args, "depth_noise_m", 0.0) > 0:
+        extra += ["--depth-noise-m", str(args.depth_noise_m)]
     stack.spawn(
         "vision",
-        module(CAMERA, "--directory", directory / "sim", "--endpoint-file", directory / "vision.json", python=python),
+        module(
+            CAMERA,
+            "--directory",
+            directory / "sim",
+            "--endpoint-file",
+            directory / "vision.json",
+            *extra,
+            python=python,
+        ),
     )
     return stack.wait_for(directory / "vision.json", "vision")["vision"]
 
@@ -249,6 +262,7 @@ def start_locomanilab(stack, args, directory, state_port, command_port):
             args.benchmark_task,
             "--seed",
             args.seed,
+            *(["--ignore-step-budget"] if getattr(args, "ignore_step_budget", False) else []),
             python=python,
         ),
         env=NO_GL,
@@ -310,10 +324,17 @@ def main() -> None:
     p.add_argument("--directory", type=Path, required=True)
     p.add_argument("--scene", default="flat")
     p.add_argument("--benchmark-task", help="exact native LocoManiLab task ID")
+    p.add_argument(
+        "--ignore-step-budget",
+        action="store_true",
+        help="do not terminate a native LocoManiLab task at its short native max_steps (for real-time unpaused runs)",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--heading-deg", type=float, default=0.0, help="the robot's start heading")
     p.add_argument("--paused", action="store_true")
     p.add_argument("--no-vision", action="store_true")
+    p.add_argument("--camera", choices=("d455", "d435"), default="d455", help="simulated camera profile")
+    p.add_argument("--depth-noise-m", type=float, default=0.0, help="simulated depth noise sigma at 1m (metres)")
     p.add_argument("--viewer", action="store_true", help="open an interactive window (needs a display)")
     p.add_argument("--checkpoint", type=Path, help="controller bundle with deploy.yaml and ONNX")
     p.add_argument("--port", type=int, default=0, help="link server port (default: any free port)")
