@@ -39,15 +39,16 @@ from wbc.paths import data_root, timestamped
 from wbc.planner import plan as plan_motion
 from wbc.robot.hands import current_hand
 from wbc.session import observation as observations
-from wbc.session.perception import draw_points
+from wbc.session.perception import draw_points, draw_regions
 from wbc.session.perception import perceive as perceive_points
+from wbc.session.perception import perceive_region as measure_regions
 from wbc.session.runs import RunBook, public, segment_id
 from wbc.session.store import Journal, SessionFiles, read_json, write_json
 
 __all__ = ["OPS", "Session", "SessionState", "new_directory"]
 
 # The operations a session host serves (its /call) and the CLI's commands: each the Session method of that name
-OPS = ("status", "observe", "perceive", "plan", "execute", "grip", "look", "aim", "wait", "close", "show", "log")
+OPS = ("status", "observe", "perceive", "perceive_region", "plan", "execute", "grip", "look", "aim", "wait", "close", "show", "log")
 
 BUSY_RETRY_S = 1.0  # an append the link is not ready for is retried this long
 RESEND_S = 1.0  # an unknown run's append is sent again at most this often
@@ -280,20 +281,33 @@ class Session:
     def perceive(self, points, show: bool = False) -> dict:
         """3D points in the latest observation's frame O for normalized image points ``[x, y]`` (0–1000); ``show``
         adds the camera image with the points marked and numbered."""
+        return self._measure("perceive", points, show)
+
+    def perceive_region(self, boxes, show: bool = False) -> dict:
+        return self._measure("perceive_region", boxes, show)
+
+    def _measure(self, op, selections, show):
         with self._command:
             self._open()
             obs = observations.load(self.files, self._latest("obs"))
             if not obs.has_vision:
                 raise WbcError(ErrorCode.PRECONDITION, f"{obs.id} has no RGB-D")
-            located = perceive_points(obs.depth(), obs.camera, points)
-            out = {"observation_id": obs.id, "points": [{k: v for k, v in p.items() if k != "pixel"} for p in located]}
+            if op == "perceive":
+                located = perceive_points(obs.depth(), obs.camera, selections)
+                out = {"points": [{k: v for k, v in p.items() if k != "pixel"} for p in located]}
+                draw = draw_points
+            else:
+                located = measure_regions(obs.depth(), obs.camera, selections)
+                out = {"regions": located}
+                draw = draw_regions
+            out["observation_id"] = obs.id
             if show:
-                image = obs.file(f"perceive-{len(list(obs.path.glob('perceive-*.png'))) + 1}.png")
-                draw_points(obs.rgb(), located, image, f"perceive on {obs.id}: points in request order")
+                image = obs.file(f"{op}-{len(list(obs.path.glob(f'{op}-*.png'))) + 1}.png")
+                draw(obs.rgb(), located, image, f"{op} on {obs.id}: in request order")
                 out["images"] = [self._relative(image)]
             with obs.file("percepts.jsonl").open("a") as stream:
                 stream.write(json.dumps(out) + "\n")
-            self._event("perceive", observation=obs.id)
+            self._event(op, observation=obs.id)
             return out
 
     def plan(self, request: dict, *, slower: bool = False) -> dict:

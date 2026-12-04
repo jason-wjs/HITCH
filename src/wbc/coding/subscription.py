@@ -41,7 +41,7 @@ def resolve_codex_binary(codex: Path) -> Path:
 
 
 @contextmanager
-def subscription_env(codex: Path, temporary: Path, worker: list[str], record: Path):
+def subscription_env(codex: Path, temporary: Path, worker: list[str] | None, record: Path):
     """Bind the worker's loopback exec-server to a private Unix socket."""
     source_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     auth = source_home / "auth.json"
@@ -61,6 +61,10 @@ def subscription_env(codex: Path, temporary: Path, worker: list[str], record: Pa
     result = subprocess.run([str(codex), "login", "status"], env=env, text=True, capture_output=True, timeout=15)
     if result.returncode or "Logged in using ChatGPT" not in result.stdout + result.stderr:
         raise RuntimeError("Codex requires a valid host ChatGPT login")
+    if worker is None:
+        # Stdio MCP children require a local Codex environment.
+        yield env
+        return
     transport = temporary / "executor"
     transport.mkdir()
     command = [

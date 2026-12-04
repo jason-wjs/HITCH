@@ -601,6 +601,10 @@ def _unchanged() -> str:
 
 
 # ---------------------------------------------------------------- perception
+def regions(result: dict) -> str:
+    return "Visible surface measurements in O (metres): " + json.dumps(result["regions"], separators=(",", ":"))
+
+
 def perceived(result: dict) -> str:
     points = result["points"]
     valid = [p for p in points if p.get("valid")]

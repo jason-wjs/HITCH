@@ -55,3 +55,22 @@ def execute(request: dict, *, observation_id: str) -> dict:
 def finish(success: bool, summary: str) -> dict:
     """Record the agent's outcome claim; the trusted runner scores the task separately."""
     return _call("finish", success=success, summary=summary)
+
+
+def perceive_region(boxes: list, *, observation_id: str) -> dict:
+    """Measure visible surfaces inside normalized rectangles."""
+    return _call("perceive_region", boxes=boxes, observation_id=observation_id)
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("observe", "perceive", "perceive_region", "execute", "finish"))
+    parser.add_argument("arguments", nargs="?", help="JSON object (default: stdin)")
+    cli = parser.parse_args()
+    raw = cli.arguments
+    if raw is None and (cli.operation != "observe" or not sys.stdin.isatty()):
+        raw = sys.stdin.read()
+    print(json.dumps(_call(cli.operation, **json.loads(raw or "{}"))))

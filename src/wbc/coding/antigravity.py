@@ -91,3 +91,12 @@ def agy_result(log: Path, stderr: Path | None = None, returncode: int | None = 0
     if error:
         record["last_agent_error"] = str(error)
     return record
+
+
+def write_mcp_plugin(workspace, config):
+    plugin = workspace / ".agents/plugins/hitch_robot"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(
+        json.dumps({"name": "hitch-robot", "version": "1.0.0", "description": "Episode robot tools"})
+    )
+    (plugin / "mcp_config.json").write_text(json.dumps({"mcpServers": {"hitch_robot": config}}))

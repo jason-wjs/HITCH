@@ -1,4 +1,4 @@
-"""The model's tools: three, each a fixed sequence of the session host's operations (docs/REFERENCE.md).
+"""The model's tools, each a fixed sequence of the session host's operations (docs/REFERENCE.md).
 
 - ``execute``: ``plan`` the structured request, and if it is ready, ``execute``
   it, wait until it has been played, close or open the fingers it asks for
@@ -58,7 +58,7 @@ def _field(kind, description: str, **more) -> dict:
 
 
 def schemas() -> dict[str, dict]:
-    """Parameter schemas of the three tools; the full rules are in the system prompt (prompts/system.md)."""
+    """Parameter schemas of the tools; the full rules are in the system prompt (prompts/system.md)."""
     vector = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
     waypoint = _object(
         {
@@ -146,6 +146,18 @@ def schemas() -> dict[str, dict]:
                 ),
             },
             ["points"],
+        ),
+        "perceive_region": _object(
+            {
+                "boxes": _field(
+                    "array",
+                    "Normalized [x1,y1,x2,y2] rectangles",
+                    minItems=1,
+                    maxItems=20,
+                    items={**point, "minItems": 4, "maxItems": 4},
+                )
+            },
+            ["boxes"],
         ),
         "finish": _object(
             {
@@ -326,12 +338,18 @@ class Tools:
         return Result(render.execute(view), images, record, moved=True)
 
     def _perceive(self, points: list) -> Result:
-        record = {"tool": "perceive", "calls": []}
-        result = self._step(record, "perceive", points=points, show=True)
+        return self._measure("perceive", points=points)
+
+    def _perceive_region(self, boxes: list) -> Result:
+        return self._measure("perceive_region", boxes=boxes)
+
+    def _measure(self, op, **selections):
+        record = {"tool": op, "calls": []}
+        result = self._step(record, op, **selections, show=True)
         if result is None:
             return Result(render.failure(record["calls"][-1]["error"], "Perceiving"), data=record)
         images = self._fetch(result)
-        return Result(render.perceived(result), images, record)
+        return Result(render.perceived(result) if op == "perceive" else render.regions(result), images, record)
 
     def _finish(self, success: bool, summary: str) -> Result:
         claimed = success.strip().lower() == "true" if isinstance(success, str) else bool(success)

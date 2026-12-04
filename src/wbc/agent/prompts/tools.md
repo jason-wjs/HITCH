@@ -18,6 +18,10 @@ Measure selected image points in the latest observation. Give `points: [[x,y], .
 
 The result lists the points in your order with their 3D positions in O, and returns the image with the points marked and numbered from 1; check that each landed on the surface you meant.
 
+## perceive_region
+
+Measure visible surfaces in 1–20 rectangles on the current RGB image. Give normalized boxes [x1,y1,x2,y2], ordered left to right and top to bottom (0–1000). Each result gives the sampled valid-depth fraction, retained sample count, median center and 5th–95th percentile bounds in O (metres). These describe visible pixels, which may include multiple surfaces.
+
 ## finish
 
 End the episode; make it the only tool call of your last reply. `success`: true only if your latest observations show the task done. `summary`: what you did, what you saw at the end, and anything uncertain.

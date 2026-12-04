@@ -41,6 +41,10 @@ COMMANDS = {
             ("--show", {"action": "store_true", "default": None, "help": "also the image with the points marked"}),
         ],
     ),
+    "perceive_region": (
+        "Measure normalized image rectangles in frame O",
+        [("boxes", {"type": json_value}), ("--show", {"action": "store_true"})],
+    ),
     "plan": (
         "plan a request (docs/REFERENCE.md) from the reference tail, in the latest observation's frame",
         [("request", {"type": json_value, "help": 'JSON object, e.g. {"height": 0.65, "walk": {"target": [0.4, 0]}}'})],

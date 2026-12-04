@@ -112,7 +112,7 @@ class ProviderTests(unittest.TestCase):
         for extra in (
             ["--provider", "antigravity", "--service-tier", "priority"],
             ["--provider", "antigravity", "--max-decisions", "5"],
-            ["--provider", "chatgpt", "--effort", "high"],
+            ["--provider", "chatgpt", "--model", "other"],
         ):
             with self.subTest(extra=extra):
                 stderr = io.StringIO()

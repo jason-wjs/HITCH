@@ -15,7 +15,7 @@ from wbc.coding.providers import PROVIDERS, Provider
 
 
 class Gateway(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = False
+    daemon_threads = True
 
     def __init__(
         self,

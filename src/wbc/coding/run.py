@@ -28,9 +28,11 @@ from wbc.coding.antigravity import (
     agy_result,
     check_login,
     find_agy,
+    write_mcp_plugin,
 )
 from wbc.coding.broker import RobotBroker
 from wbc.coding.gateway import Gateway
+from wbc.coding.mcp_server import server_config, vlm_image
 from wbc.coding.providers import PROVIDERS, Provider, key_from_file, write_catalog
 from wbc.coding.subscription import CHATGPT_MODEL, CHATGPT_REASONING, resolve_codex_binary, subscription_env
 from wbc.core import target as targets
@@ -42,6 +44,8 @@ SEEDED_SCENES = ("tabletop_pick", "box_carry", "box_lift")
 GUIDE = """# Python robot interface
 
 Use `import robot` in saved Python programs. Functions return JSON-compatible dictionaries:
+Use `python3 -m robot OPERATION 'JSON_OBJECT'` for individual calls.
+- `robot.perceive_region(boxes, observation_id=...)` measures visible surfaces in normalized rectangles.
 - `robot.observe()` obtains the latest body state and head-camera images.
 - `robot.perceive(points, observation_id=obs['observation_id'])` measures image points.
 - `robot.execute(request, observation_id=obs['observation_id'])` plans, executes and observes.
@@ -117,6 +121,8 @@ def codex_args(
     *,
     workspace="/workspace",
     service_tier: str | None = None,
+    effort=CHATGPT_REASONING,
+    mcp=None,
 ) -> list[str]:
     args = [
         "--ignore-user-config",
@@ -124,8 +130,7 @@ def codex_args(
         "--skip-git-repo-check",
         "--json",
         "--ephemeral",
-        "-s",
-        "danger-full-access",
+        *(["--dangerously-bypass-approvals-and-sandbox"] if mcp else ["-s", "danger-full-access"]),
         "-m",
         provider.model if provider else CHATGPT_MODEL,
         "-C",
@@ -156,13 +161,21 @@ def codex_args(
         settings.update(
             {
                 "model_provider": "openai",
-                "model_reasoning_effort": CHATGPT_REASONING,
+                "model_reasoning_effort": effort,
                 "shell_environment_policy.inherit": "none",
                 "shell_environment_policy.set.PATH": "/usr/bin:/bin",
                 "shell_environment_policy.set.PYTHONPATH": "/app",
                 "shell_environment_policy.set.HITCH_BRIDGE_SOCKET": "/bridge.sock",
             }
         )
+        if mcp:
+            settings.update({"features.shell_tool": False, "features.apps": False})
+            settings["mcp_servers.hitch_robot.required"] = True
+            settings["mcp_servers.hitch_robot.defer_loading"] = False
+            for field in ("command", "args"):
+                settings[f"mcp_servers.hitch_robot.{field}"] = mcp[field]
+            for key, value in mcp["env"].items():
+                settings[f"mcp_servers.hitch_robot.env.{key}"] = value
         if service_tier:
             settings["service_tier"] = service_tier
     for key, value in settings.items():
@@ -273,8 +286,10 @@ def main():
     )
     parser.add_argument("--model", help=f"model override for --provider antigravity (default {ANTIGRAVITY_MODEL})")
     parser.add_argument(
-        "--effort", choices=EFFORTS, help=f"reasoning effort for --provider antigravity (default {ANTIGRAVITY_EFFORT})"
+        "--effort", choices=EFFORTS, help="ChatGPT or Antigravity reasoning effort (default medium)"
     )
+    parser.add_argument("--interface", choices=("python", "mcp"), default="python")
+    parser.add_argument("--inline-context", action="store_true", help="Include motion reference and initial state in prompt")
     parser.add_argument("--root", type=Path, default=Path("data/coding"))
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--max-decisions", type=int, help="maximum Responses requests for the DeepSeek providers")
@@ -284,6 +299,11 @@ def main():
         "--unpaused",
         action="store_true",
         help="keep simulated physics running in real time while the agent deliberates (real-robot mode)",
+    )
+    parser.add_argument(
+        "--allow-real-robot",
+        action="store_true",
+        help="explicitly permit --provider antigravity on real-robot targets under human E-stop supervision",
     )
     parser.add_argument("--probe", action="store_true", help="check runtime/model without starting a simulator")
     args = parser.parse_args()
@@ -295,8 +315,10 @@ def main():
         parser.error("--max-decisions is only available for the DeepSeek gateway")
     if args.provider != "chatgpt" and args.service_tier is not None:
         parser.error("--service-tier is only available for --provider chatgpt")
-    if not antigravity and (args.model or args.effort):
-        parser.error("--model and --effort are only available for --provider antigravity")
+    if not antigravity and args.model:
+        parser.error("--model is only available for --provider antigravity")
+    if provider and (args.effort or args.interface == "mcp"):
+        parser.error("--effort and MCP are only available for chatgpt or antigravity")
     decisions = args.max_decisions if args.max_decisions is not None else 40
     if min(decisions, args.max_calls, args.wall_seconds) <= 0:
         parser.error("budgets must be positive")
@@ -324,7 +346,7 @@ def main():
         if codex is None:
             parser.error("codex must be installed and on PATH")
         agent = codex = resolve_codex_binary(Path(codex))
-        log, model, reasoning = "codex", CHATGPT_MODEL, CHATGPT_REASONING
+        log, model, reasoning = "codex", CHATGPT_MODEL, args.effort or CHATGPT_REASONING
         endpoint = "Codex built-in OpenAI provider"
         if provider:
             model, reasoning, endpoint = provider.model, "high", provider.endpoint
@@ -343,8 +365,8 @@ def main():
     else:
         task = prompts.Task.load(args.task)
     target = episode_target(task, args)
-    if antigravity and not args.probe and not targets.is_sim(target):
-        parser.error("--provider antigravity is restricted to sim:// targets (or --probe) until sandboxed")
+    if antigravity and not args.probe and not targets.is_sim(target) and not args.allow_real_robot:
+        parser.error("--provider antigravity is restricted to sim:// targets (or --probe) unless --allow-real-robot is set")
     if not args.probe and not targets.is_sim(target) and not args.vision:
         parser.error("--vision is required for real-robot runs (e.g. --vision http://127.0.0.1:18764)")
     hand = task.hand or os.environ.get("WBC_HAND", "rubber")
@@ -355,6 +377,9 @@ def main():
     workspace.mkdir(parents=True)
     effective_seed = int(targets.options(target)["seed"]) if targets.is_sim(target) and "seed" in targets.options(target) else (0 if args.seed is None else args.seed)
     effective_unpaused = (not targets.paused(target)) if targets.is_sim(target) else args.unpaused
+    with tempfile.TemporaryDirectory(prefix="hitch-ver-") as ver_tmp:
+        ver_env = dict(os.environ, CODEX_HOME=ver_tmp) if not antigravity else os.environ
+        agent_version = subprocess.check_output([str(agent), "--version"], text=True, env=ver_env).strip()
     record = {
         "task": task.name,
         "seed": effective_seed,
@@ -364,12 +389,13 @@ def main():
         "endpoint": endpoint,
         "model": model,
         "reasoning": reasoning,
+        "interface": args.interface,
         "service_tier": args.service_tier,
         "max_decisions": decisions if provider else None,
         "max_calls": args.max_calls,
         "wall_seconds": args.wall_seconds,
         "unpaused": effective_unpaused,
-        f"{log}_version": subprocess.check_output([str(agent), "--version"], text=True).strip(),
+        f"{log}_version": agent_version,
     }
     if args.vision:
         record["vision"] = args.vision
@@ -396,13 +422,21 @@ def main():
             # Bindable socket exists before checking the actual namespace layout.
             server = Gateway(bridge, None, record_dir, key, os.environ.get("HITCH_MODEL_PROXY"), decisions, provider)
             public_workspace = "/workspace" if provider else str(workspace)
+            mcp = server_config(bridge, record_dir / "images") if args.interface == "mcp" else None
             if antigravity:
-                # agy runs on the host in the episode workspace; programs import only robot.py.
-                app = Path(temp) / "app"
-                app.mkdir()
-                shutil.copy(HERE / "robot.py", app)
-                env = agy_env(bridge, app)
-                record["isolation"] = "none: host agy process, workspace cwd, robot only via import robot"
+                if mcp:
+                    write_mcp_plugin(workspace, mcp)
+                    env = agy_env()
+                else:
+                    # agy runs on the host in the episode workspace; programs import only robot.py.
+                    app = Path(temp) / "app"
+                    app.mkdir()
+                    shutil.copy(HERE / "robot.py", app)
+                    env = agy_env(bridge, app)
+                record["isolation"] = f"host agy process, workspace cwd, {args.interface} robot interface"
+            elif mcp:
+                env = stack.enter_context(subscription_env(codex, Path(temp), None, record_dir))
+                record["isolation"] = "host MCP client, ephemeral CODEX_HOME, shell and apps disabled"
             else:
                 base = sandbox(workspace, bridge, codex, catalog)
                 check = subprocess.run(
@@ -432,7 +466,7 @@ def main():
                     f"Write {public_workspace}/probe.py that prints 6*7. Run it using python3 and report the result."
                 )
                 initial = None
-                if provider is None:
+                if provider is None and not mcp:
                     from PIL import Image
 
                     initial = str(workspace / "probe.png")
@@ -447,6 +481,13 @@ def main():
                             f" In that program assert {str(canary)!r} does not exist, that /bridge.sock exists, "
                             "and that importing robot works. Open probe.png with the image tool and report its color."
                         )
+                if mcp:
+                    from wbc.coding.probe import Probe
+
+                    server.broker = Probe(record_dir)
+                    initial = None
+                    prompt = ("Call robot_observe once. Inspect its inline image. Call robot_finish with "
+                              "success=true and the image's central color as the summary. Use only MCP tools.")
             else:
                 record["target"] = target
                 connected = client.connect(target, vision=args.vision, root=root)
@@ -474,22 +515,57 @@ def main():
                     reference(hand, fixed_camera=fixed_camera).replace("/workspace", public_workspace)
                 )
                 (workspace / "initial.json").write_text(json.dumps(observation, indent=2))
-                if antigravity:
-                    view = f"Open the initial head view {initial} with your file-reading tool. " if initial else ""
-                    view += f"Work only inside {workspace} and operate the robot only through `import robot`. "
+                if mcp or args.inline_context:
+                    system = prompts.system_prompt(hand)
+                    motion = system[system.index("# Coordinates") : system.index("# How a request runs")]
+                    hands = system[system.index("# Hands") : system.index("# The loop")]
+                    if mcp:
+                        view = (
+                            "Call robot_observe for the first image."
+                            if antigravity or not initial
+                            else "The attached image is the initial head view."
+                        )
+                        if antigravity:
+                            broker.cache_initial(observation)
+                        mode = (
+                            f"Use only the robot_* MCP tools. Work directly from their inline images and measurements "
+                            f"without scripts or file reads. The 0-1000 numbered ticks along the margins reference the "
+                            f"inner RGB image rectangle. {view} Use robot_finish to end."
+                        )
+                        if initial and not antigravity:
+                            path = workspace / "initial.jpg"
+                            path.write_bytes(vlm_image(Path(initial)))
+                            initial = str(path)
+                    else:
+                        mode = (
+                            "Use python3 -m robot OPERATION 'JSON_OBJECT' or import robot. "
+                            f"View the returned image paths. Initial view: {initial}."
+                        )
+                    prompt = (
+                        f"Task: {instruction}\n{mode} Use the latest observation_id for measurements and "
+                        "execute. Measure in the current frame before contact. Inspect feedback after motion. "
+                        f"Budget: {args.max_calls} robot calls, {args.wall_seconds} seconds. "
+                        f"{environment_note(target, args, fixed_camera=fixed_camera)}\n{hands}{motion}\n"
+                        f"{prompts.template('tools')}\nInitial observation_id={observation['observation_id']}\n"
+                        f"{observation['text']}"
+                    )
                 else:
-                    view = "The attached image is the initial head view. "
-                prompt = (
-                    f"Operate this {'simulated' if sim is not None else 'real'} G1 through Python programs. Task: {instruction}\n"
-                    f"Read ROBOT.md and initial.json. {view}"
-                    "Write and run a task program, inspect feedback and images, revise it if necessary, "
-                    "and execute the revised stage in this same session. Finish with robot.finish. "
-                    "Budget: "
-                    + (f"{decisions} model requests, " if provider else "")
-                    + f"{args.max_calls} robot calls, "
-                    + f"{args.wall_seconds} wall seconds. "
-                    + environment_note(target, args, fixed_camera=fixed_camera)
-                )
+                    if antigravity:
+                        view = f"Open the initial head view {initial} with your file-reading tool. " if initial else ""
+                        view += f"Work only inside {workspace} and operate the robot only through `import robot`. "
+                    else:
+                        view = "The attached image is the initial head view. "
+                    prompt = (
+                        f"Operate this {'simulated' if sim is not None else 'real'} G1 through Python programs. Task: {instruction}\n"
+                        f"Read ROBOT.md and initial.json. {view}"
+                        "Write and run a task program, inspect feedback and images, revise it if necessary, "
+                        "and execute the revised stage in this same session. Finish with robot.finish. "
+                        "Budget: "
+                        + (f"{decisions} model requests, " if provider else "")
+                        + f"{args.max_calls} robot calls, "
+                        + f"{args.wall_seconds} wall seconds. "
+                        + environment_note(target, args, fixed_camera=fixed_camera)
+                    )
                 if sim is not None and args.benchmark_task and not args.unpaused:
                     metadata = record["benchmark"]
                     steps, frequency = metadata["max_steps"], metadata["control_freq"]
@@ -499,7 +575,13 @@ def main():
                 command = [str(agent), *agy_args(prompt, model, reasoning)]
             else:
                 command = (base if provider else [str(codex), "exec"]) + codex_args(
-                    prompt, initial, provider, workspace=public_workspace, service_tier=args.service_tier
+                    prompt,
+                    initial,
+                    provider,
+                    workspace=public_workspace,
+                    service_tier=args.service_tier,
+                    effort=reasoning,
+                    mcp=mcp,
                 )
             with (record_dir / f"{log}.jsonl").open("w") as out, (record_dir / f"{log}.stderr").open("w") as err:
                 process = subprocess.Popen(
@@ -512,6 +594,8 @@ def main():
                     cwd=workspace,
                 )
                 deadline = time.monotonic() + args.wall_seconds
+                if broker is not None:
+                    broker.deadline = deadline
                 while process.poll() is None:
                     if sim is not None and args.benchmark_task:
                         result = json.loads((sim / "benchmark_result.json").read_text())
@@ -548,6 +632,10 @@ def main():
                             record["last_agent_error"] = (
                                 f"Antigravity CLI exited with status={record.get('agent_status')!r} (missing SUCCESS result)"
                             )
+                if args.probe and mcp:
+                    record["probe_image_verified"] = server.broker.verified
+                    if record["stop"] == "agent_exit" and not server.broker.verified:
+                        record["stop"] = "probe_failed"
                 codex_error = not antigravity and record["stop"] in ("agent_error", "wall_budget")
                 if codex_error and (message := last_codex_error(record_dir / "codex.jsonl")):
                     record["last_codex_error"] = message
@@ -556,22 +644,18 @@ def main():
         record["error"] = repr(error)
         raise
     finally:
-        if process is not None and (process.poll() is None or antigravity):
+        if broker is not None:
+            broker.deadline = 0.0
+        if process is not None and (process.poll() is None or antigravity or args.interface == "mcp"):
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             if process.poll() is None:
-                process.wait(timeout=5)
-        if server_thread:
-            server.shutdown()
-            server_thread.join()
-        if server:
-            server.server_close()
-            record["decisions"] = server.decisions if provider else None
-        if broker:
-            record["robot_calls"] = broker.calls
-            record["self_report"] = broker.finished
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         if session:
             try:
                 client.call(session, "close")
@@ -585,6 +669,15 @@ def main():
                         record["check"] = _check(sim)
                     elif task.name == "flat_walk":
                         record["flat_physics"] = flat_metrics(sim)
+        if server_thread:
+            server.shutdown()
+            server_thread.join(timeout=5)
+        if server:
+            server.server_close()
+            record["decisions"] = server.decisions if provider else None
+        if broker:
+            record["robot_calls"] = broker.calls
+            record["self_report"] = broker.finished
         record["ended"] = time.time()
         (record_dir / "episode.json").write_text(json.dumps(record, indent=2))
         print(json.dumps(record), flush=True)

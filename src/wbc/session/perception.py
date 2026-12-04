@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import BytesIO
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -135,8 +136,122 @@ def draw_points(rgb, points: list[dict], output, title: str) -> None:
             stroke_fill=(10, 16, 25),
             font=font(13),
         )
+    _save_marked(image, output, title)
+
+
+CAPTION_HEIGHT = 30
+
+
+def _save_marked(image, output, title):
     # The title sits in a strip above the image, so it never hides points near the top edge.
-    canvas = Image.new("RGB", (image.width, image.height + 30), BACKGROUND)
-    canvas.paste(image, (0, 30))
+    canvas = Image.new("RGB", (image.width, image.height + CAPTION_HEIGHT), BACKGROUND)
+    canvas.paste(image, (0, CAPTION_HEIGHT))
     ImageDraw.Draw(canvas).text((9, 5), title, fill=FOREGROUND, font=font(13))
     canvas.save(output)
+
+
+def perceive_region(depth, camera: Camera, boxes) -> list[dict]:
+    """Robust surface statistics on a bounded uniform sample of each normalized ROI."""
+    if not isinstance(boxes, (list, tuple)) or not 1 <= len(boxes) <= 20:
+        raise invalid("boxes: give 1-20 normalized rectangles")
+    height, width = depth.shape
+    regions = []
+    for box in boxes:
+        if (
+            not isinstance(box, (list, tuple))
+            or len(box) != 4
+            or not all(type(c) in (int, float) and 0 <= c <= 1000 for c in box)
+            or box[0] >= box[2]
+            or box[1] >= box[3]
+        ):
+            raise invalid(f"expected [x1,y1,x2,y2] in increasing order, 0-1000: {box!r}")
+        x1, y1, x2, y2 = [round(c * (n - 1) / 1000) for c, n in zip(box, (width, height, width, height), strict=True)]
+        # Collect all valid pixels first so thin/sparse surfaces are never missed by a coarse grid stride,
+        # then bound ray-unprojection cost uniformly.
+        samples = 384 if camera.distortion else 1024
+        roi = depth[y1 : y2 + 1, x1 : x2 + 1]
+        v_all, u_all = np.nonzero(np.isfinite(roi) & (roi > 0))
+        region = dict(
+            box=list(box),
+            valid=bool(u_all.size),
+            valid_ratio=round(float(u_all.size / roi.size), 4),
+            point_count=0,
+            center_xyz=None,
+            min_xyz=None,
+            max_xyz=None,
+            size_xyz=None,
+            top_z_m=None,
+            bottom_z_m=None,
+            median_depth_m=None,
+        )
+        regions.append(region)
+        if not u_all.size:
+            continue
+        if u_all.size > samples:
+            pick = np.linspace(0, u_all.size - 1, samples, dtype=int)
+            u, v = u_all[pick], v_all[pick]
+        else:
+            u, v = u_all, v_all
+        z = roi[v, u]
+        if z.size >= 8:
+            low, high = np.percentile(z, [10, 90])
+            keep = (z >= low) & (z <= high)
+            if not keep.any():
+                keep[:] = True
+        else:
+            keep = np.ones(z.size, dtype=bool)
+        pixels = np.column_stack((x1 + u[keep], y1 + v[keep]))
+        optical = pixel_rays(pixels, camera.to_dict()) * z[keep, None]
+        xyz = optical @ camera.pose[:3, :3].T + camera.pose[:3, 3]
+        lower, center, upper = np.percentile(xyz, [5, 50, 95], axis=0).round(3)
+        region.update(
+            point_count=len(xyz),
+            center_xyz=center.tolist(),
+            min_xyz=lower.tolist(),
+            max_xyz=upper.tolist(),
+            size_xyz=(upper - lower).round(3).tolist(),
+            top_z_m=float(upper[2]),
+            bottom_z_m=float(lower[2]),
+            median_depth_m=round(float(np.median(z[keep])), 3),
+        )
+    return regions
+
+
+def draw_regions(rgb, regions, output, title):
+    image = Image.fromarray(np.asarray(rgb)).convert("RGB")
+    draw = ImageDraw.Draw(image)
+    for index, region in enumerate(regions, 1):
+        x1, y1, x2, y2 = [round(c * (n - 1) / 1000) for c, n in zip(region["box"], image.size * 2, strict=True)]
+        if x1 == x2 and y1 == y2:
+            draw.point((x1, y1), fill="lime")
+        elif x1 == x2 or y1 == y2:
+            draw.line((x1, y1, x2, y2), fill="lime", width=1)
+        else:
+            draw.rectangle((x1, y1, x2, y2), outline="lime", width=2)
+        draw.text((x1, y1), str(index), fill="white", stroke_width=1, stroke_fill="black")
+    _save_marked(image, output, title)
+
+
+def add_axis_ticks(rgb) -> Image.Image:
+    image = Image.fromarray(np.asarray(rgb)).convert("RGB")
+    left, top = 32, 18
+    canvas = Image.new("RGB", (image.width + left + 15, image.height + top + 7), BACKGROUND)
+    canvas.paste(image, (left, top))
+    draw = ImageDraw.Draw(canvas)
+    label = font(10)
+    for i in range(11):
+        x = left + round(i * (image.width - 1) / 10)
+        y = top + round(i * (image.height - 1) / 10)
+        draw.line((x, top - 4, x, top - 1), fill=FOREGROUND)
+        draw.line((left - 4, y, left - 1, y), fill=FOREGROUND)
+        if image.width >= 240 or i in (0, 5, 10):
+            draw.text((x, top - 5), str(i * 100), anchor="mb", font=label, fill=FOREGROUND)
+        if image.height >= 120 or i in (0, 5, 10):
+            draw.text((left - 5, y), str(i * 100), anchor="rm", font=label, fill=FOREGROUND)
+    return canvas
+
+
+def encode_vlm_jpeg(image, quality=85) -> bytes:
+    buffer = BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=quality)
+    return buffer.getvalue()

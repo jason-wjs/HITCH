@@ -36,10 +36,17 @@ class RobotBroker:
         self.calls = 0
         self.finished: dict | None = None
         self.last_result: dict | None = None
+        self.deadline: float | None = None
+        self._initial_cached: dict | None = None
         self._observation: dict | None = None
         self._image_paths: dict[str, str] = {}
         self._sequence = 0
         self._lock = threading.Lock()
+
+    def cache_initial(self, result: dict) -> None:
+        """Allow one free replay of the pre-captured initial observation (e.g. MCP first observe)."""
+        with self._lock:
+            self._initial_cached = result
 
     def dispatch(self, payload: dict) -> dict:
         """Run one explicit operation and immediately record its source and result.
@@ -48,6 +55,18 @@ class RobotBroker:
         available after the budget is exhausted, and makes the broker terminal.
         """
         with self._lock:
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                raise ValueError("Wall-clock budget exhausted.")
+            if (
+                isinstance(payload, dict)
+                and payload.get("op") == "observe"
+                and not payload.get("args")
+                and self._initial_cached is not None
+            ):
+                cached = self._initial_cached
+                self._initial_cached = None
+                return cached
+            self._initial_cached = None
             self._sequence += 1
             sequence = self._sequence
             programs = self._snapshot(sequence)
@@ -86,10 +105,11 @@ class RobotBroker:
                 }
                 if (result.data or {}).get("refused"):
                     response["refused"] = result.data["refused"]
-                if op == "perceive":
+                if op in ("perceive", "perceive_region"):
+                    field = "points" if op == "perceive" else "regions"
                     for call in (result.data or {}).get("calls", ()):
-                        if call["op"] == "perceive" and call.get("result") is not None:
-                            response["points"] = call["result"]["points"]
+                        if call["op"] == op and call.get("result") is not None:
+                            response[field] = call["result"][field]
                 self.finished = result.finished or self.finished
                 self.last_result = self._public(response)
                 return self.last_result
@@ -105,19 +125,20 @@ class RobotBroker:
         op, args = payload.get("op"), payload.get("args", {})
         fields = {
             "observe": set(),
+            "perceive_region": {"boxes", "observation_id"},
             "perceive": {"points", "observation_id"},
             "execute": {"request", "observation_id"},
             "finish": {"success", "summary"},
         }
         if not isinstance(op, str) or op not in fields:
-            raise ValueError("Robot operation must be observe, perceive, execute, or finish.")
+            raise ValueError("Robot operation must be observe, perceive, perceive_region, execute, or finish.")
         if not isinstance(args, dict) or set(args) != fields[op]:
             raise ValueError(f"{op} requires exactly {sorted(fields[op])}.")
         if self.finished is not None:
             raise ValueError("This episode has already finished.")
         if op != "finish" and self.calls >= self.max_calls:
             raise ValueError(f"Robot-call budget exhausted ({self.max_calls}); finish the episode.")
-        if op in ("perceive", "execute"):
+        if op in ("perceive", "perceive_region", "execute"):
             observation_id = args["observation_id"]
             if not isinstance(observation_id, str) or observation_id != self.tools.seen:
                 raise ValueError(f"Observation is stale; current observation_id is {self.tools.seen!r}. Observe again.")
@@ -125,6 +146,8 @@ class RobotBroker:
             if not isinstance(args["request"], dict):
                 raise ValueError("execute request must be a dictionary.")
             return op, args["request"]
+        if op == "perceive_region":
+            return op, {"boxes": args["boxes"]}
         if op == "perceive":
             return op, {"points": args["points"]}
         if op == "finish" and (not isinstance(args["success"], bool) or not isinstance(args["summary"], str)):
