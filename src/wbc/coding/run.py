@@ -171,7 +171,6 @@ def codex_args(
         if mcp:
             settings.update({"features.shell_tool": False, "features.apps": False})
             settings["mcp_servers.hitch_robot.required"] = True
-            settings["mcp_servers.hitch_robot.defer_loading"] = False
             for field in ("command", "args"):
                 settings[f"mcp_servers.hitch_robot.{field}"] = mcp[field]
             for key, value in mcp["env"].items():

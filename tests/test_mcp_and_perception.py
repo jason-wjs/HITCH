@@ -132,6 +132,7 @@ class McpTests(unittest.TestCase):
             self.assertIn('model_reasoning_effort="high"', args)
             self.assertIn("--dangerously-bypass-approvals-and-sandbox", args)
             self.assertIn("mcp_servers.hitch_robot.env.HITCH_BRIDGE_SOCKET=" + json.dumps(str(path / "bridge")), args)
+            self.assertFalse(any("defer_loading" in item for item in args))
             agy = agy_args("task", effort="high")
             self.assertEqual(agy[agy.index("--effort") + 1], "high")
             write_mcp_plugin(path, config)
@@ -144,6 +145,30 @@ class McpTests(unittest.TestCase):
         self.assertTrue(by_name["robot_observe"]["readOnlyHint"])
         self.assertFalse(by_name["robot_execute"]["readOnlyHint"])
         self.assertFalse(by_name["robot_finish"]["readOnlyHint"])
+        exec_tool = next(t for t in tool_list() if t["name"] == "robot_execute")
+        self.assertIn('"request"', exec_tool["description"])
+        # Top-level motion fields in robot_execute normalize into request; unknown fields still pass through untouched
+        with patch("wbc.coding.mcp_server.robot._call", return_value={"observation_id": "obs-2", "text": "ok", "images": []}) as mocked:
+            mcp_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "robot_execute", "arguments": {"observation_id": "obs-1", "walk": {"target": [0.1, 0.0], "turn_deg": 0}}},
+                }
+            )
+            mocked.assert_called_once_with("execute", observation_id="obs-1", request={"walk": {"target": [0.1, 0.0], "turn_deg": 0}})
+        with patch("wbc.coding.mcp_server.robot._call", side_effect=ValueError("bad args")) as mocked:
+            res = mcp_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 88,
+                    "method": "tools/call",
+                    "params": {"name": "robot_execute", "arguments": {"observation_id": "obs-1", "bogus": 1}},
+                }
+            )["result"]
+            self.assertTrue(res["isError"])
+            mocked.assert_called_once_with("execute", observation_id="obs-1", bogus=1)
         # Invalid request id is rejected cleanly
         bad = mcp_response({"jsonrpc": "2.0", "id": True, "method": "ping"})
         self.assertEqual(bad["error"]["code"], -32600)

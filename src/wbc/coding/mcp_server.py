@@ -39,6 +39,11 @@ def server_config(socket, images):
 def tool_list():
     descriptions = tool_descriptions()
     descriptions["observe"] = "Get the latest body state, observation_id and head view."
+    descriptions["execute"] = (
+        descriptions["execute"]
+        + ' Pass {"observation_id": "...", "request": {...}} '
+        "(put motion fields such as walk, height, torso, hands, wait_s inside request)."
+    )
     specs = schemas()
     specs["observe"] = {"type": "object", "properties": {}, "additionalProperties": False}
     for op in ("perceive", "perceive_region", "execute"):
@@ -121,6 +126,10 @@ def response(message):
         args = params.get("arguments", {})
         if name not in [s["name"] for s in tool_list()] or not isinstance(args, dict):
             return error(-32602, "Invalid tool name or arguments")
+        if name == "robot_execute" and "request" not in args and "observation_id" in args:
+            motion = {k: v for k, v in args.items() if k != "observation_id"}
+            if motion and set(motion) <= set(schemas()["execute"]["properties"]):
+                args = {"observation_id": args["observation_id"], "request": motion}
         try:
             reply = robot._call(name.removeprefix("robot_"), **args)
         except (KeyError, TypeError, ValueError, RuntimeError, OSError, http.client.HTTPException) as exc:
