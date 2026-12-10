@@ -583,12 +583,12 @@ class SemiPrivilegedEnv:
         h_obs = np.asarray(art["handle_obs"], dtype=float)
         side = ("left" if h_obs[1] >= 0.0 else "right") if hand == "auto" else hand
         y_sign = 1.0 if side == "left" else -1.0
-        # Align laterally so handle sits comfortably inside Revo2 arm reach (y near +/-0.12)
-        if abs(h_obs[1] - y_sign * 0.12) > 0.08 or h_obs[0] > 0.45:
-            dx = float(h_obs[0] - 0.38) if h_obs[0] > 0.45 else 0.0
-            dy = float(h_obs[1] - y_sign * 0.12)
+        # Align into handle sweet spot (x in [0.34, 0.44], y near +/-0.10) so jittered spawns hook behind the bar cleanly
+        if abs(h_obs[1] - y_sign * 0.10) > 0.08 or h_obs[0] > 0.44 or h_obs[0] < 0.34:
+            dx = float(h_obs[0] - 0.37) if (h_obs[0] > 0.44 or h_obs[0] < 0.34) else 0.0
+            dy = float(h_obs[1] - y_sign * 0.10) if abs(h_obs[1] - y_sign * 0.10) > 0.08 else 0.0
             dx, dy = _clamp_walk_step(dx, dy, max_step=0.28)
-            if math.hypot(dx, dy) > 0.04:
+            if math.hypot(dx, dy) > 0.03:
                 self.execute({"walk": {"target": [round(dx, 3), round(dy, 3)], "turn_deg": 0}}, stage_id=f"{stage_id}:align_handle")
                 art = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
                 h_obs = np.asarray(art["handle_obs"], dtype=float)
@@ -600,10 +600,8 @@ class SemiPrivilegedEnv:
 
         # 1) Hook onto handle bar cleanly from above-front so curled fingers wrap behind the bar!
         orient_h = {"palm": "down"} if art["type"] == "slide" else {"palm": "inward"}
-        # For a slide handle protruding toward -x (pull_obs ~ [-1,0,0]), palm sits close behind & above the bar
-        # so open fingers extend forward PAST the bar (+x), then power-grip hooks firmly behind the handle bar!
         pre = np.array([float(h_obs[0] - 0.07), float(h_obs[1]), float(h_obs[2] + 0.07)], dtype=float)
-        grasp = np.array([float(h_obs[0] - 0.03), float(h_obs[1]), float(h_obs[2] + 0.02)], dtype=float)
+        grasp = np.array([float(h_obs[0] - 0.025), float(h_obs[1]), float(h_obs[2] + 0.012)], dtype=float)
         if side == "right" and grasp[1] > -0.07:
             grasp[1] = pre[1] = -0.07
         elif side == "left" and grasp[1] < 0.07:

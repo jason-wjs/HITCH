@@ -126,9 +126,9 @@ def storyboard_from_task_spec(spec: TaskSpec, targets: dict | None = None) -> St
 
 
 def format_failure_diagnostic(ep_dir: Path, verdict: dict) -> str:
-    """Produce a compact diagnostic summary for the Robot-Dev Coding Agent refinement loop."""
+    """Produce a compact, rich diagnostic summary for the Robot-Dev Coding Agent refinement loop."""
     ep_dir = Path(ep_dir)
-    imgs = sorted((ep_dir / "images").glob("*_rgb.png")) if (ep_dir / "images").is_dir() else []
+    imgs = sorted((ep_dir / "workspace" / "images").glob("*_rgb.png")) if (ep_dir / "workspace" / "images").is_dir() else []
     last_img = str(imgs[-1]) if imgs else "none"
     v1 = verdict.get("v1_goal") or {}
     v2 = verdict.get("v2_process") or {}
@@ -136,14 +136,54 @@ def format_failure_diagnostic(ep_dir: Path, verdict: dict) -> str:
     v_vis = verdict.get("v_vis") or {}
     v_pace = verdict.get("v_pace") or {}
     nb = v1.get("native_benchmark") or {}
+    vis_stages = {
+        k: {
+            "passed": sv.get("passed"),
+            "ratio": sv.get("visible_frame_ratio"),
+            "last_k": sv.get("last_k_visible"),
+            "max_px": sv.get("max_visible_px"),
+        }
+        for k, sv in (v_vis.get("stages") or {}).items()
+    }
     lines = [
         f"task={verdict.get('task_id')} passed_vla={verdict.get('passed_vla')}",
         f"failure_reasons={verdict.get('failure_reasons')}",
-        f"v1: passed={v1.get('passed')} native_success={nb.get('success')} steps={nb.get('steps')}/{nb.get('max_steps')} stage={nb.get('stage')}",
+        f"v1: passed={v1.get('passed')} native_success={nb.get('success')} reason={nb.get('reason')} steps={nb.get('steps')}/{nb.get('max_steps')} stage={nb.get('stage')}",
         f"v2: passed={v2.get('passed')} contact_s={v2.get('effector_contact_s')} causal_s={v2.get('causal_contact_s')} max_spd={v2.get('max_object_speed_m_s')}",
-        f"v3: passed={v3.get('passed')} roll={v3.get('max_abs_roll_deg')} pitch={v3.get('max_abs_pitch_deg')} min_z={v3.get('min_pelvis_z_m')} jitter={v3.get('hf_jitter_deg')}",
-        f"v_vis: passed={v_vis.get('passed')} ratio={v_vis.get('visible_frame_ratio')} last_k={v_vis.get('last_k_visible')} stages={ {k: v.get('passed') for k, v in (v_vis.get('stages') or {}).items()} }",
+        f"v3: passed={v3.get('passed')} roll={v3.get('max_abs_roll_deg')} pitch={v3.get('max_abs_pitch_deg')} gyro={v3.get('max_gyro_deg_s')} min_z={v3.get('min_pelvis_z_m')} jitter={v3.get('hf_jitter_deg')}",
+        f"v_vis: passed={v_vis.get('passed')} stages={vis_stages}",
         f"v_pace: passed={v_pace.get('passed')} dead_ratio={v_pace.get('active_dead_time_ratio')} max_stall_s={v_pace.get('max_active_stall_s')} p95_med={v_pace.get('p95_to_median_speed')}",
-        f"last_keyframe_image={last_img}",
     ]
+    ep_json = ep_dir / "episode.json"
+    if ep_json.is_file():
+        try:
+            ep = json.loads(ep_json.read_text())
+            if ep.get("stage_trace"):
+                trace = [
+                    f"{s.get('stage_id')}(moved={s.get('moved')}{',trig=' + str(s['recovery_trigger']) if s.get('recovery_trigger') else ''})"
+                    for s in ep["stage_trace"][:16]
+                ]
+                lines.append("stage_trace: " + " -> ".join(trace))
+            if ep.get("teacher_output"):
+                lines.append("teacher_output: " + json.dumps(ep["teacher_output"])[:300])
+            if ep.get("error"):
+                lines.append(f"python_error: {ep['error']}")
+        except Exception:
+            pass
+    robot_log = ep_dir / "robot.jsonl"
+    if robot_log.is_file():
+        rejects = []
+        for raw in robot_log.read_text().splitlines():
+            if not raw.strip():
+                continue
+            try:
+                ev = json.loads(raw)
+            except Exception:
+                continue
+            txt = (ev.get("result") or {}).get("text", "") if isinstance(ev.get("result"), dict) else ""
+            if "Planning failed" in txt:
+                rejects.append(txt.splitlines()[0][:200])
+        if rejects:
+            lines.append("planner_rejections: " + " | ".join(rejects[:4]))
+    lines.append(f"last_keyframe_image={last_img}")
     return "\n".join(lines)

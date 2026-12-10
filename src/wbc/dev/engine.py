@@ -229,9 +229,12 @@ PRIMITIVES_API_DOC = """Available SemiPrivilegedEnv API (`env`) and SceneOracle 
 Hard rules for `run_teacher(env, spec)`:
 1. NEVER mutate MuJoCo qpos/qvel or teleport/weld objects; ONLY act through `env` primitives or `env.execute(...)`.
 2. ALWAYS call `env.approach_and_look(...)` before grasping, articulating, or placing so the fixed head ZED Mini satisfies staged continuous `V_vis`.
-3. Keep trajectories smooth and free of unnecessary pauses (`V_pace` requires `active_dead_time_ratio <= 0.15`).
-4. Check `env.is_terminal()` between stages and stop cleanly once achieved.
-5. For multi-object tasks (e.g., putting two items into a receptacle sequentially), check `env.oracle.list_roles()` / scene_targets object role names carefully, call `env.home_hands(open_fingers=True)` or start the second approach cleanly after releasing the first item.
+   - IMPORTANT: Before grasping an object, call `env.approach_and_look(role, stand_dist=0.40)` with default `height=None, torso_pitch_deg=None, keep_hand_side=None`. Do NOT crouch or pass `keep_hand_side` before you actually hold an object!
+   - `grasp_aligned(role, hand="right", preset="power", palm="angled", stand_dist=0.38)` is pre-calibrated (default `grasp_x_offset=-0.015, grasp_z_offset=0.0`); start with those defaults before tuning offsets.
+3. Keep scripts SHORT and direct (avoid redundant walks or extra pauses) so `steps < max_steps`, `V_pace` (`active_dead_time_ratio <= 0.15`), and `V3` (`max_gyro_deg_s <= 150`) pass cleanly.
+4. Check `env.is_terminal()` between stages and stop immediately once achieved.
+5. Return a small dict summarizing key oracle outputs (e.g. `contact_dist_m`, `open_fraction`) for diagnostics.
+6. For multi-object tasks, check `env.oracle.list_roles()` / `scene_targets` role names carefully and call `env.home_hands(open_fingers=True)` between objects if needed.
 """
 
 
