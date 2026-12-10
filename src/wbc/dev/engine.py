@@ -215,15 +215,16 @@ PRIMITIVES_API_DOC = """Available SemiPrivilegedEnv API (`env`) and SceneOracle 
 - `env.oracle.query_contact(role, side=None)` -> min contact distance (m)
 - `env.is_terminal()` -> True once native LocoManiLab marks task complete or budget reached
 - `env.approach_and_look(role, stand_dist=0.40, lateral_offset=0.0, max_steps=8, height=None, torso_pitch_deg=None, keep_hand_side=None, is_articulated=False)`
-- `env.grasp_aligned(role, hand="auto"|"left"|"right", preset="power"|"pinch"|"lateral", pre_offset_xy=0.08, pre_offset_z=0.05, grasp_x_offset=-0.015, grasp_z_offset=0.0, palm="angled"|"inward"|"down", stand_dist=0.40)`
-  (Default `palm="angled"` automatically uses a 40-deg scoop for compact items like apples and a 20-deg wrap for taller cylinders/boxes like cans & boxed food!)
+- `env.grasp_aligned(role, hand="auto"|"left"|"right", preset="power"|"pinch"|"lateral", pre_offset_xy=0.025, pre_offset_z=0.095, grasp_x_offset=-0.005, grasp_z_offset=0.0, palm="angled"|"inward"|"down", stand_dist=0.40)`
+  (Default `palm="angled"` automatically uses a steep counter-clearing top-down scoop for compact items like apples and a side-wrap for taller cylinders/boxes!)
 - `env.lift_and_hold(hand, delta_z=0.34, hold_s=1.2, stand_height=0.75, retract_x=0.06)`
 - `env.place_on_or_in(hand, dest_role, clearance_z=0.14, drop_z_offset=0.05, stand_dist=0.46, release_preset="open")`
   (Automatically turns/walks to observe `dest_role` first to satisfy pre-place `V_vis`, lowers, releases, and retreats!)
 - `env.articulate_joint(role_or_joint=None, target_fraction=0.95, hand="auto"|"left"|"right", pull_steps=3, stand_dist=0.46)`
-  (For opening slide drawers use `target_fraction=0.95` to clear 0.80 thresholds with margin; for closing slide drawers use `target_fraction=0.0` — the primitive automatically hooks for pulls and pushes cleanly with a closed fist for closes.)
+  (For opening slide drawers use `target_fraction=0.95` to clear 0.80 thresholds with margin; for closing slide drawers use `target_fraction=0.0` and `stand_dist=0.30` — the primitive automatically hooks for pulls and uses a single fast flat-palm push for closes.)
 - `env.bimanual_carry(role, dest_xy_world=None, lift_delta_z=0.22, hold_s=1.2, stand_dist=0.54)`
-- `env.turn_in_place(yaw_deg)` / `env.home_hands(open_fingers=False)` / `env.execute(request, stage_id=...)` / `env.finish(success, summary)`
+- `env.turn_in_place(yaw_deg, keep_hand_side=None)` / `env.home_hands(open_fingers=False)` / `env.execute(request, stage_id=...)` / `env.finish(success, summary)`
+  (ALWAYS pass `keep_hand_side=hand` to `turn_in_place` and `approach_and_look` whenever holding an object so the hand moves with the torso!)
 - `retime_waypoints(start_xyz, waypoints, ref_speed_m_s=0.22)` from `wbc.dev.primitives`
 
 Hard rules for `run_teacher(env, spec)`:
@@ -381,12 +382,12 @@ def synthesize_teacher(
             PRIMITIVES_API_DOC,
             "Return ONLY one ```python ... ``` code block containing the complete module.",
         ]
-        if best_code and best_passed_count > 0:
-            prompt_parts.append(
-                f"Best script so far (passed {best_passed_count}/{len(verify_episodes)} verify episodes — preserve what works and ONLY make a targeted fix for the failing episode!):\n```python\n{best_code}\n```"
-            )
-        elif prev_code:
+        if prev_code:
             prompt_parts.append(f"Previous script (iteration {it - 1}):\n```python\n{prev_code}\n```")
+        if best_code and best_passed_count > 0 and best_code != prev_code:
+            prompt_parts.append(
+                f"Best script so far (passed {best_passed_count}/{len(verify_episodes)} verify episodes — preserve what works and make a DIFFERENT targeted fix for the failing episode!):\n```python\n{best_code}\n```"
+            )
         if last_diag:
             prompt_parts.append(f"Previous evaluation failure diagnostic (fix ALL listed failure_reasons):\n{last_diag}")
 
@@ -428,7 +429,7 @@ def synthesize_teacher(
                 else:
                     diags.append(f"episode_idx={ep_idx} crashed: {res.get('error')}")
                 break  # fail-fast on first failing seed to save compute
-        if passed_count > best_passed_count:
+        if passed_count >= best_passed_count:
             best_passed_count = passed_count
             best_code = code
         history.append({"iteration": it, "all_passed": all_ok, "passed_count": passed_count, "runs": iter_runs})
