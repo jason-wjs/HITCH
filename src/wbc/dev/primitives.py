@@ -294,9 +294,9 @@ class SemiPrivilegedEnv:
         *,
         hand: str = "auto",
         preset: str = "power",
-        pre_offset_xy: float = 0.08,
-        pre_offset_z: float = 0.05,
-        grasp_x_offset: float = -0.015,
+        pre_offset_xy: float = 0.025,
+        pre_offset_z: float = 0.095,
+        grasp_x_offset: float = -0.022,
         grasp_z_offset: float = 0.0,
         palm: str = "angled",
         stand_dist: float = 0.40,
@@ -403,8 +403,8 @@ class SemiPrivilegedEnv:
             pre_pt = np.array(
                 [
                     float(max(0.20, g_pt[0] - (0.06 if is_tall else pre_offset_xy))),
-                    float(g_pt[1] + y_sign * 0.03),
-                    float(min(1.14, g_pt[2] + (0.05 if is_tall else pre_offset_z))),
+                    float(g_pt[1] + y_sign * (0.03 if is_tall else 0.02)),
+                    float(min(1.15, g_pt[2] + (0.05 if is_tall else pre_offset_z))),
                 ],
                 dtype=float,
             )
@@ -445,6 +445,23 @@ class SemiPrivilegedEnv:
             )
             res = self.execute(req_retry, stage_id=stage, recovery_trigger="grasp_ik_torso_lean")
         dist_after = self.oracle.query_contact(role, side=side)
+        if res.get("moved") and dist_after > 0.045 and not self.is_terminal():
+            # Automatic 1-shot closed-loop re-grasp if a rolling tabletop object nudged slightly before finger closure
+            p_cur = self._palm_obs(side)
+            lift_pt = np.array([max(0.22, float(p_cur[0] - 0.03)), float(p_cur[1]), min(1.15, float(p_cur[2] + 0.10))], dtype=float)
+            open_wps = retime_waypoints(p_cur, [{"position": lift_pt.tolist()}], ref_speed_m_s=0.25, min_dur_s=0.45)
+            self.execute(
+                {"hands": {side: {"waypoints": open_wps, "grip": "open"}}},
+                stage_id=f"{stage}:reopen",
+                recovery_trigger="grasp_miss_reopen",
+            )
+            if not self.is_terminal():
+                geom = self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+                c = np.asarray(geom["center_obs"], dtype=float)
+                half = np.asarray(geom["half_extents"], dtype=float)
+                req_re, grasp_pt, lean_deg = _build_grasp_req(c, half)
+                res = self.execute(req_re, stage_id=stage, recovery_trigger="grasp_miss_retry")
+                dist_after = self.oracle.query_contact(role, side=side)
         return {
             "ok": bool(res.get("moved") and dist_after <= 0.08),
             "side": side,
@@ -596,10 +613,16 @@ class SemiPrivilegedEnv:
         h_obs = np.asarray(art["handle_obs"], dtype=float)
         side = ("left" if h_obs[1] >= 0.0 else "right") if hand == "auto" else hand
         y_sign = 1.0 if side == "left" else -1.0
-        # Align into handle sweet spot only when genuinely outside reach (avoids wasting 2 s on tiny adjustments)
-        if abs(h_obs[1] - y_sign * 0.10) > 0.12 or h_obs[0] > 0.48 or h_obs[0] < 0.28:
-            dx = float(h_obs[0] - 0.37) if (h_obs[0] > 0.48 or h_obs[0] < 0.28) else 0.0
-            dy = float(h_obs[1] - y_sign * 0.10) if abs(h_obs[1] - y_sign * 0.10) > 0.12 else 0.0
+        lo, hi = art["range"]
+        target_q = lo + target_fraction * (hi - lo)
+        delta_q = target_q - art["qpos"]
+        is_slide_push = art["type"] == "slide" and delta_q < 0
+
+        # Align into handle sweet spot only when genuinely outside reach (for push, open handle at 0.20..0.48 m is ideal!)
+        min_x_ok = 0.18 if is_slide_push else 0.28
+        if abs(h_obs[1] - y_sign * 0.10) > 0.14 or h_obs[0] > 0.48 or h_obs[0] < min_x_ok:
+            dx = float(h_obs[0] - (0.30 if is_slide_push else 0.37)) if (h_obs[0] > 0.48 or h_obs[0] < min_x_ok) else 0.0
+            dy = float(h_obs[1] - y_sign * 0.10) if abs(h_obs[1] - y_sign * 0.10) > 0.14 else 0.0
             dx, dy = _clamp_walk_step(dx, dy, max_step=0.28)
             if math.hypot(dx, dy) > 0.03:
                 self.execute({"walk": {"target": [round(dx, 3), round(dy, 3)], "turn_deg": 0}}, stage_id=f"{stage_id}:align_handle")
@@ -611,17 +634,11 @@ class SemiPrivilegedEnv:
         if p_norm > 1e-6:
             pull_obs /= p_norm
 
-        # 1) Hook onto handle bar cleanly for pull, or align closed fist behind handle face for push
-        lo, hi = art["range"]
-        target_q = lo + target_fraction * (hi - lo)
-        delta_q = target_q - art["qpos"]
-        is_slide_push = art["type"] == "slide" and delta_q < 0
-
+        # 1) Hook onto handle bar cleanly for pull, or close fist right behind handle face for push
         orient_h = {"palm": "down"} if art["type"] == "slide" else {"palm": "inward"}
         if is_slide_push:
-            # Close fingers cleanly BEFORE pushing forward into drawer front/handle so fingers never snag
-            pre = np.array([float(max(0.18, h_obs[0] - 0.08)), float(h_obs[1]), float(h_obs[2] + 0.01)], dtype=float)
-            grasp = np.array([float(max(0.20, h_obs[0] - 0.03)), float(h_obs[1]), float(h_obs[2] + 0.005)], dtype=float)
+            pre = np.array([float(max(0.18, h_obs[0] - 0.06)), float(h_obs[1]), float(h_obs[2] + 0.01)], dtype=float)
+            grasp = pre.copy()
         else:
             pre = np.array([float(h_obs[0] - 0.07), float(h_obs[1]), float(h_obs[2] + 0.07)], dtype=float)
             grasp = np.array([float(h_obs[0] - 0.025), float(h_obs[1]), float(h_obs[2] + 0.012)], dtype=float)
@@ -631,13 +648,19 @@ class SemiPrivilegedEnv:
             grasp[1] = pre[1] = 0.07
 
         p0 = self._palm_obs(side)
-        wps_grasp = retime_waypoints(
-            p0,
-            [
+        grasp_raw_wps = (
+            [{"position": pre.tolist(), "orientation": orient_h}]
+            if is_slide_push
+            else [
                 {"position": pre.tolist(), "orientation": orient_h},
                 {"position": grasp.tolist(), "orientation": orient_h},
-            ],
-            ref_speed_m_s=0.22,
+            ]
+        )
+        wps_grasp = retime_waypoints(
+            p0,
+            grasp_raw_wps,
+            ref_speed_m_s=0.25 if is_slide_push else 0.22,
+            min_dur_s=0.45,
         )
         req: dict[str, Any] = {"hands": {side: {"waypoints": wps_grasp, "grip": "power"}}}
         leaned_for_handle = False
@@ -655,7 +678,7 @@ class SemiPrivilegedEnv:
             if leaned_for_handle:
                 # Straightening torso + pulling palm back in place pulls drawer 20+ cm with zero walk/IK conflict!
                 p_cur = self._palm_obs(side)
-                pull_end = np.array([max(0.20, float(p_cur[0] - (abs(delta_q) + 0.05))), float(p_cur[1]), float(p_cur[2])], dtype=float)
+                pull_end = np.array([max(0.18, float(p_cur[0] - (abs(delta_q) + 0.08))), float(p_cur[1]), float(p_cur[2])], dtype=float)
                 wps_pull = retime_waypoints(p_cur, [{"position": pull_end.tolist(), "orientation": orient_h}], ref_speed_m_s=0.16, min_dur_s=0.9)
                 res = self.execute(
                     {"hands": {side: {"waypoints": wps_pull}}, "torso": {"pitch_deg": 0, "yaw_deg": 0}, "body_duration_s": 1.0, "wait_s": 1.1},
@@ -664,7 +687,7 @@ class SemiPrivilegedEnv:
             else:
                 # Whole-body linear stepback while holding the hooked handle keeps palm level at handle height
                 # without arm-retraction slip, smoothly opening the drawer past target_fraction and holding 1.1 s.
-                step_back = float(np.clip(abs(delta_q) + 0.06, 0.14, 0.24))
+                step_back = float(np.clip(abs(delta_q) + 0.12, 0.22, 0.29))
                 res = self.execute(
                     {
                         "walk": {"target": [round(-step_back, 3), 0.0], "turn_deg": 0},
@@ -676,16 +699,17 @@ class SemiPrivilegedEnv:
             art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
         elif is_slide_push:
             p_cur = self._palm_obs(side)
-            total_disp = float(np.clip(abs(delta_q) + 0.05, 0.14, 0.24))
-            push_end = p_cur + (-pull_obs) * total_disp
-            if float(push_end[0]) > 0.42:
-                # Mirror of stepback pull: push smoothly forward within 0.42 m reach, then gentle step-in if needed
-                push_end[0] = 0.42
-            wps_push = retime_waypoints(p_cur, [{"position": push_end.tolist(), "orientation": orient_h}], ref_speed_m_s=0.18, min_dur_s=0.8)
+            total_disp = float(np.clip(abs(delta_q) + 0.08, 0.18, 0.28))
+            push_end = h_obs + (-pull_obs) * total_disp
+            push_end[1] = float(p_cur[1])
+            push_end[2] = float(h_obs[2] + 0.01)
+            if float(push_end[0]) > 0.44:
+                push_end[0] = 0.44
+            wps_push = retime_waypoints(p_cur, [{"position": push_end.tolist(), "orientation": orient_h}], ref_speed_m_s=0.20, min_dur_s=0.75)
             push_req: dict[str, Any] = {"hands": {side: {"waypoints": wps_push}}, "wait_s": 1.1}
             if push_end[0] > 0.37:
                 push_req["torso"] = {"pitch_deg": 15, "yaw_deg": 0}
-                push_req["body_duration_s"] = 1.0
+                push_req["body_duration_s"] = 0.9
             res = self.execute(push_req, stage_id=f"{stage_id}:push")
             art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
             if art_after["open_fraction"] > max(0.12, target_fraction + 0.10) and not self.is_terminal():
