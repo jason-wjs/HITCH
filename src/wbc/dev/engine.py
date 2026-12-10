@@ -497,6 +497,8 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
         cmd.append("--is-recovery")
 
     env = _ensure_benchmark_python(apply_profile_env(os.environ, get_profile(job.get("profile", "g1_revo2_zedmini"))))
+    if job.get("_start_delay_s"):
+        time.sleep(float(job["_start_delay_s"]))
     started = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
     try:
@@ -585,10 +587,14 @@ def expand_teacher_batch(
     """Run zero-LLM view-aware concurrent expansion across jobs and aggregate full-denominator metrics."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    tagged = [{**j, "_resume": resume} for j in jobs]
+    w = max(1, int(workers))
+    tagged = [
+        {**j, "_resume": resume, "_start_delay_s": (idx * 2.0 if idx < w else 0.0)}
+        for idx, j in enumerate(jobs)
+    ]
 
     results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+    with ThreadPoolExecutor(max_workers=w) as pool:
         futs = [pool.submit(_run_expansion_job, j, out_dir, timeout_s) for j in tagged]
         for fut in as_completed(futs):
             results.append(fut.result())

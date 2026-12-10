@@ -150,7 +150,7 @@ class SemiPrivilegedEnv:
         rem = ((yaw_deg + 180.0) % 360.0) - 180.0
         res: dict = {"moved": False}
         while abs(rem) > 6.0 and not self.is_terminal():
-            step = max(-105, min(105, int(round(rem))))
+            step = max(-90, min(90, int(round(rem))))
             req: dict[str, Any] = {
                 "walk": {"target": [0.0, 0.0], "turn_deg": step},
                 "torso": {"pitch_deg": 0, "yaw_deg": 0},
@@ -303,8 +303,8 @@ class SemiPrivilegedEnv:
         *,
         hand: str = "auto",
         preset: str = "power",
-        pre_offset_xy: float = 0.025,
-        pre_offset_z: float = 0.095,
+        pre_offset_xy: float = 0.045,
+        pre_offset_z: float = 0.075,
         grasp_x_offset: float = -0.005,
         grasp_z_offset: float = 0.0,
         palm: str = "angled",
@@ -329,10 +329,10 @@ class SemiPrivilegedEnv:
         side = ("left" if c[1] >= 0.0 else "right") if hand == "auto" else hand
         y_sign = 1.0 if side == "left" else -1.0
 
-        # Align target laterally into Revo2's verified arm sweet spot (y near +/-0.14) without walking forward into desks
-        low_target = float(c[2]) < 0.72
-        desired_x = min(0.34 if low_target else max(0.39, stand_dist), max(0.30, stand_dist))
-        max_x = max(0.42, stand_dist + 0.02)
+        # Align target laterally into Revo2's verified arm sweet spot (y near +/-0.14) and close enough (x ~ 0.34)
+        # so the forearm clears counter edges cleanly from above
+        desired_x = min(0.34, max(0.30, stand_dist))
+        max_x = max(0.38, stand_dist)
         desired_y = y_sign * 0.14
         need_x = c[0] > max_x or c[0] < 0.23
         need_y = abs(c[1] - desired_y) > 0.06
@@ -361,15 +361,15 @@ class SemiPrivilegedEnv:
                     dtype=float,
                 )
             elif palm == "angled":
-                # Compact tabletop objects (apples, small items): steeper top-down scoop clears counter lips with forearm
-                normal_vec = np.array([0.0, -y_sign * 0.62, -0.785], dtype=float)
-                pocket_d = float(np.clip(float(cur_half[1]) * 0.72, 0.018, 0.028))
+                # Compact tabletop objects (apples, small items): verified 40-deg Revo2 scoop orientation
+                normal_vec = np.array([0.0, -y_sign * 0.766, -0.643], dtype=float)
+                pocket_d = float(np.clip(float(cur_half[1]) * 0.60, 0.015, 0.024))
                 orient = {"normal": [round(float(v), 4) for v in normal_vec], "fingers": [1.0, 0.0, 0.0]}
                 g_pt = np.array(
                     [
                         float(cur_c[0] + grasp_x_offset),
                         float(cur_c[1] - normal_vec[1] * pocket_d),
-                        float(cur_c[2] - normal_vec[2] * pocket_d + 0.004 + grasp_z_offset),
+                        float(cur_c[2] - normal_vec[2] * pocket_d + grasp_z_offset),
                     ],
                     dtype=float,
                 )
@@ -412,7 +412,7 @@ class SemiPrivilegedEnv:
             pre_pt = np.array(
                 [
                     float(max(0.20, g_pt[0] - (0.06 if is_tall else pre_offset_xy))),
-                    float(g_pt[1] + y_sign * (0.03 if is_tall else 0.02)),
+                    float(g_pt[1] + y_sign * (0.03 if is_tall else 0.045)),
                     float(min(1.15, g_pt[2] + (0.05 if is_tall else pre_offset_z))),
                 ],
                 dtype=float,
@@ -422,7 +422,7 @@ class SemiPrivilegedEnv:
                 raw_wps.append({"position": clear_pt.tolist(), "orientation": orient})
             raw_wps.append({"position": pre_pt.tolist(), "orientation": orient})
             raw_wps.append({"position": g_pt.tolist(), "orientation": orient})
-            w = retime_waypoints(s_palm, raw_wps, ref_speed_m_s=0.22)
+            w = retime_waypoints(s_palm, raw_wps, ref_speed_m_s=0.34, min_dur_s=0.40)
             rq: dict[str, Any] = {"hands": {side: {"waypoints": w, "grip": preset}}}
             if l_deg > 0:
                 rq["torso"] = {"pitch_deg": l_deg, "yaw_deg": 0}
@@ -576,9 +576,10 @@ class SemiPrivilegedEnv:
             w = retime_waypoints(
                 p0,
                 [{"position": above.tolist()}, {"position": drop.tolist()}],
-                ref_speed_m_s=0.22,
+                ref_speed_m_s=0.32,
+                min_dur_s=0.40,
             )
-            rq: dict[str, Any] = {"hands": {hand: {"waypoints": w, "grip": release_preset}}, "wait_s": 0.4}
+            rq: dict[str, Any] = {"hands": {hand: {"waypoints": w, "grip": release_preset}}, "wait_s": 0.25}
             if l_deg > 0:
                 rq["torso"] = {"pitch_deg": l_deg, "yaw_deg": 0}
                 rq["body_duration_s"] = 1.2
@@ -658,8 +659,8 @@ class SemiPrivilegedEnv:
             pull_obs /= p_norm
 
         if is_slide_push:
-            # Flat forward open-palm push in ONE smooth execute call (zero 1 s grip-close delay, zero finger snag!)
-            orient_push = {"normal": [1.0, 0.0, 0.0], "fingers": [0.0, 0.0, 1.0]}
+            # Valid palm-down single-call push (zero 1 s grip-close delay, stays comfortably inside step budget!)
+            orient_push = {"palm": "down"}
             y_push = float(h_obs[1])
             if side == "right" and y_push > -0.07:
                 y_push = -0.07
