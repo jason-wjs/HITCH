@@ -55,6 +55,10 @@ def _ensure_benchmark_python(env: dict[str, str]) -> dict[str, str]:
         if d not in parts:
             parts.insert(0, d)
     out["PYTHONPATH"] = os.pathsep.join(parts)
+    # Keep ONNX/OpenBLAS single-threaded per worker so concurrent simulator rollouts have zero thread contention
+    out.setdefault("OMP_NUM_THREADS", "1")
+    out.setdefault("OPENBLAS_NUM_THREADS", "1")
+    out.setdefault("MKL_NUM_THREADS", "1")
     return out
 
 

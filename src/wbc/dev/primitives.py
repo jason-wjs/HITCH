@@ -339,19 +339,16 @@ class SemiPrivilegedEnv:
                 c = np.asarray(geom["center_obs"], dtype=float)
 
         def _build_grasp_req(cur_c: np.ndarray, cur_half: np.ndarray, extra_lean: int = 0, force_height: float | None = None):
-            is_tall = float(cur_half[2]) >= 0.045
             if palm == "angled":
-                # Unified verified 40-deg Revo2 scoop orientation (27/27 locked); for tall cans/boxes aim at upper barrel
-                # so the palm clears the desk standing upright without crouch-induced PD lag!
+                # Unified verified 40-deg Revo2 scoop orientation (27/27 locked across tabletop items!)
                 normal_vec = np.array([0.0, -y_sign * 0.766, -0.643], dtype=float)
                 pocket_d = float(np.clip(float(cur_half[1]) * 0.65, 0.016, 0.026))
-                z_bias = min(0.032, float(cur_half[2]) * 0.48) if is_tall else 0.0
                 orient: dict[str, Any] = {"normal": [round(float(v), 4) for v in normal_vec], "fingers": [1.0, 0.0, 0.0]}
                 g_pt = np.array(
                     [
                         float(cur_c[0] + grasp_x_offset),
                         float(cur_c[1] - normal_vec[1] * pocket_d),
-                        float(cur_c[2] + z_bias - normal_vec[2] * pocket_d + grasp_z_offset),
+                        float(cur_c[2] - normal_vec[2] * pocket_d + grasp_z_offset),
                     ],
                     dtype=float,
                 )
@@ -376,7 +373,7 @@ class SemiPrivilegedEnv:
             sh_dist = float(np.linalg.norm(g_pt - sh_est))
             if torso_pitch_deg is not None:
                 l_deg = _round5(torso_pitch_deg + extra_lean, 0, 35)
-            elif sh_dist > 0.46 or g_pt[0] > 0.42:
+            elif sh_dist > 0.45 or g_pt[0] > 0.42:
                 l_deg = _round5(15 + extra_lean, 0, 35)
             elif g_pt[0] > 0.39 or extra_lean > 0:
                 l_deg = _round5(10 + extra_lean, 0, 35)
@@ -384,17 +381,17 @@ class SemiPrivilegedEnv:
                 l_deg = 0
 
             t_h = force_height
-            if t_h is None and (g_pt[2] < 0.65 or sh_dist > 0.505):
-                t_h = round(float(np.clip(g_pt[2] - 0.02, 0.58, 0.70)), 3)
+            if t_h is None and sh_dist > 0.50:
+                t_h = round(float(np.clip(g_pt[2] - 0.04, 0.56, 0.68)), 3)
 
             s_palm = self._palm_obs(side)
             clear_z = min(1.13, max(float(g_pt[2]) + 0.12, float(s_palm[2]) + 0.12))
             clear_pt = np.array([0.26, float(y_sign * 0.22), float(clear_z)], dtype=float)
             pre_pt = np.array(
                 [
-                    float(max(0.22, g_pt[0] - (0.04 if is_tall else pre_offset_xy))),
+                    float(max(0.22, g_pt[0] - pre_offset_xy)),
                     float(g_pt[1] + y_sign * 0.03),
-                    float(min(1.14, g_pt[2] + (0.09 if is_tall else pre_offset_z))),
+                    float(min(1.14, g_pt[2] + pre_offset_z)),
                 ],
                 dtype=float,
             )
@@ -423,7 +420,7 @@ class SemiPrivilegedEnv:
                 sdx, sdy = _clamp_walk_step(float(m_sug.group(1)), float(m_sug.group(2)), max_step=0.16)
                 if math.hypot(sdx, sdy) > 0.02:
                     self.execute(
-                        {"walk": {"target": [round(sdx, 3), round(sdy, 3)], "turn_deg": 0}},
+                        {"walk": {"target": [round(sdx, 3), round(sdy, 3)], "turn_deg": 0}, "torso": {"pitch_deg": 0, "yaw_deg": 0}},
                         stage_id=f"align_reach_retry:{role}",
                         recovery_trigger="grasp_ik_step_adjust",
                     )
@@ -547,7 +544,7 @@ class SemiPrivilegedEnv:
                 sdx, sdy = _clamp_walk_step(float(m_sug.group(1)), float(m_sug.group(2)), max_step=0.16)
                 if math.hypot(sdx, sdy) > 0.02:
                     self.execute(
-                        {"walk": {"target": [round(sdx, 3), round(sdy, 3)], "turn_deg": 0}, "hands": {hand: {"follow": "root"}}},
+                        {"walk": {"target": [round(sdx, 3), round(sdy, 3)], "turn_deg": 0}, "torso": {"pitch_deg": 0, "yaw_deg": 0}, "hands": {hand: {"follow": "root"}}},
                         stage_id=f"align_dest_retry:{dest_role}",
                         recovery_trigger="place_ik_step_adjust",
                     )
