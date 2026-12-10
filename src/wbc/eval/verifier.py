@@ -273,6 +273,10 @@ def _evaluate_visibility_stage(
     default_min_ratio: float = 0.80,
     last_k_key: str = "last_k_frames",
     default_last_k: int = 5,
+    allow_search_prefix: bool = False,
+    min_lockon_s: float = 0.8,
+    fps: float = float(FPS),
+    times: np.ndarray | None = None,
 ) -> dict:
     """Staged continuous V_vis: require sustained unoccluded visibility and strict last-k continuity."""
     torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
@@ -385,11 +389,38 @@ def _evaluate_visibility_stage(
     vis_ratio = sum(1 for f in frame_flags if f) / total
     has_enough_tail = len(frame_flags) >= last_k
     last_k_visible = bool(has_enough_tail and all(frame_flags[-last_k:]))
+
+    # Distinguish active yaw-search prefix from post-lock-on tracking when enabled (pre_grasp):
+    # Compute durations from recorded simulation timestamps (immune to paused/repeated frames).
+    def _span_s(i0: int, i1: int) -> float:
+        if times is not None and len(times) > max(i0, i1):
+            return max(0.0, float(times[i1] - times[i0]))
+        return max(0.0, float(i1 - i0) / max(float(fps), 1.0))
+
+    window_dur_s = _span_s(sample_indices[0], sample_indices[-1]) if len(sample_indices) >= 2 else 0.0
+    lockon_ratio = vis_ratio
+    lockon_dur_s = 0.0
+    if allow_search_prefix and any(frame_flags) and len(sample_indices) == len(frame_flags):
+        first_pos = next(i for i, flag in enumerate(frame_flags) if flag)
+        lock_flags = frame_flags[first_pos:]
+        lockon_ratio = sum(1 for f in lock_flags if f) / max(1, len(lock_flags))
+        lockon_dur_s = _span_s(sample_indices[first_pos], sample_indices[-1])
+        # For immediate-reach short episodes (< min_lockon_s) visible from frame 0, require full-window
+        # visibility and positive elapsed sim time; whenever a blind prefix precedes lock-on or the window
+        # is >= min_lockon_s, enforce the full min_lockon_s duration strictly.
+        if first_pos == 0 and sample_indices[0] == 0 and window_dur_s < float(min_lockon_s):
+            min_req_s = max(0.20, window_dur_s * 0.90)
+        else:
+            min_req_s = float(min_lockon_s)
+        ratio_ok = bool(lockon_dur_s >= min_req_s and lockon_ratio >= min_ratio)
+    else:
+        ratio_ok = bool(vis_ratio >= min_ratio and (times is None or window_dur_s > 0.0))
+
     passed = bool(
         best_px >= min_px
         and best_depth_ratio >= min_dr
         and best_unoccluded_ratio > 0.0
-        and vis_ratio >= min_ratio
+        and ratio_ok
         and last_k_visible
         and in_fov_frames > 0
     )
@@ -400,6 +431,8 @@ def _evaluate_visibility_stage(
         "valid_depth_ratio": round(float(best_depth_ratio), 3),
         "unoccluded_ratio": round(float(best_unoccluded_ratio), 3),
         "visible_frame_ratio": round(float(vis_ratio), 3),
+        "lockon_visible_ratio": round(float(lockon_ratio), 3),
+        "lockon_duration_s": round(float(lockon_dur_s), 3),
         "last_k_visible": last_k_visible,
         "last_k_checked": int(min(last_k, len(frame_flags))),
         "samples_checked": int(len(frame_flags)),
@@ -409,6 +442,7 @@ def _evaluate_visibility_stage(
             "min_visible_px": min_px,
             "min_valid_depth_ratio": min_dr,
             "min_visible_ratio": min_ratio,
+            "min_lockon_s": float(min_lockon_s) if allow_search_prefix else 0.0,
             "last_k_frames": last_k,
         },
     }
@@ -870,6 +904,7 @@ def verify(
     max_dist_lim = float(cp.get("max_distractor_shift_m", 0.06))
 
     verified_segments = []
+    causal_contact_start_idx: int | None = None
     if target_gid is not None and n >= 2:
         dt = np.maximum(np.diff(time), 1e-4)
         obj_speed = np.linalg.norm(np.diff(target_pos, axis=0), axis=1) / dt
@@ -892,6 +927,20 @@ def verify(
             motion_had_sustained_contact = bool(
                 win_contact_s >= min(min_contact_s, 0.08) and causal_contact_s >= min_contact_s
             )
+            # Anchor causal contact start to the contact run actively supporting task motion at/after first_m
+            # (never an earlier disconnected touch inside [win_lo, first_m)).
+            post_hits = np.where(in_contact[first_m:win_hi])[0]
+            if len(post_hits) > 0:
+                c_idx = int(first_m + post_hits[0])
+            else:
+                pre_hits = np.where(in_contact[win_lo:first_m])[0]
+                last_pre = int(win_lo + pre_hits[-1]) if len(pre_hits) > 0 else -1
+                # Only bridge an immediate <= 2-frame (0.04 s) contact gap right into first_m
+                c_idx = last_pre if (last_pre >= 0 and (first_m - last_pre) <= 2) else -1
+            if c_idx >= 0:
+                while c_idx > 0 and bool(in_contact[c_idx - 1]):
+                    c_idx -= 1
+                causal_contact_start_idx = c_idx
             if motion_had_sustained_contact:
                 verified_segments.append({"kind": "manipulation", "start_frame": win_lo, "end_frame": win_hi})
         worst_distractor = max(distractor_max_shift.values(), default=0.0)
@@ -928,13 +977,26 @@ def verify(
         else:
             onset_hits = np.where((target_pos[:, 2] - target_pos[0, 2]) >= 0.015)[0]
         contact_hits = np.where(effector_dist <= contact_dist)[0]
-        initial_contact = bool(len(contact_hits) > 0 and int(contact_hits[0]) == 0)
-        onset_candidates = []
-        if len(onset_hits):
-            onset_candidates.append(int(onset_hits[0]))
-        if len(contact_hits):
-            onset_candidates.append(int(contact_hits[0]))
-        onset = min(onset_candidates) if onset_candidates else (n - 1)
+        # Anchor pre-grasp visibility to the causal contact run responsible for object motion
+        # so an incidental early touch cannot certify a later blind manipulation.
+        if causal_contact_start_idx is not None:
+            initial_contact = bool(causal_contact_start_idx == 0)
+            onset_candidates = [int(causal_contact_start_idx)]
+            if len(onset_hits):
+                onset_candidates.append(int(onset_hits[0]))
+            onset = min(onset_candidates)
+        else:
+            # No contiguous contact run overlapped task motion: anchor to motion onset itself (if any)
+            # so a disconnected earlier touch cannot certify a later blind motion.
+            if len(onset_hits):
+                onset = int(onset_hits[0])
+                initial_contact = bool(onset == 0)
+            elif len(contact_hits):
+                onset = int(contact_hits[0])
+                initial_contact = bool(onset == 0)
+            else:
+                onset = n - 1
+                initial_contact = False
 
         stride_20hz = max(1, int(round(FPS / 20)))
         last_k = max(1, int(spec.visibility_policy.get("last_k_frames", 5)))
@@ -955,9 +1017,10 @@ def verify(
                 "best_frame": -1,
             }
         else:
-            # Pre-grasp / approach window: last 2.5 s strictly leading into manipulation onset
+            # Pre-grasp / approach window: last 2.5 s by recorded simulation timestamp leading into causal onset
             pre_end = max(0, onset - 1) if onset > 0 else 0
-            win_start = max(0, pre_end - int(2.5 * FPS))
+            t_cut = float(time[pre_end]) - 2.5
+            win_start = int(np.searchsorted(time[: pre_end + 1], t_cut, side="left"))
             tail_frames = list(range(max(win_start, pre_end - last_k + 1), pre_end + 1))
             pre_samples = sorted(set(list(range(win_start, pre_end + 1, stride_20hz)) + tail_frames))
             pre_grasp_vis = _evaluate_visibility_stage(
@@ -973,6 +1036,10 @@ def verify(
                 default_min_ratio=0.80,
                 last_k_key="last_k_frames",
                 default_last_k=5,
+                allow_search_prefix=True,
+                min_lockon_s=float(spec.visibility_policy.get("min_lockon_s", 0.8)),
+                fps=float(FPS),
+                times=time,
             )
 
         stages_vis: dict[str, dict] = {"pre_grasp": pre_grasp_vis}

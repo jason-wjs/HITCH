@@ -377,6 +377,113 @@ class EvalVerifierTests(unittest.TestCase):
             self.assertFalse(vp["passed"], vp)
             self.assertGreaterEqual(vp["max_active_stall_s"], 3.0)
 
+    def test_v_vis_allows_active_search_prefix_but_rejects_short_lockon(self):
+        """Turned-away recovery searching 1.5s then locking on >= 0.8s passes; 0.2s snap-lock fails."""
+        from scipy.spatial.transform import Rotation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a 3.2 s (160 frame) trajectory where grasp onset happens at frame 130
+            sim_dir, ep_dir = _write_synthetic_sim(Path(tmp) / "sim_search", lift_m=0.08, bring_hand_to_target=True)
+            npz = sim_dir / "physics_0000.npz"
+            with np.load(npz, allow_pickle=False) as d:
+                q_base = d["qpos"].copy()
+                qv_base = d["qvel"].copy()
+                tgt_base = d["target"].copy()
+            # Expand pre-grasp prefix to 130 frames (2.6 s), then append the 40-frame lift
+            n_pre = 130
+            q_ext = np.vstack([np.repeat(q_base[:1], n_pre, axis=0), q_base[20:]])
+            qv_ext = np.vstack([np.zeros((n_pre, qv_base.shape[1])), qv_base[20:]])
+            tgt_ext = np.vstack([np.repeat(tgt_base[:1], n_pre, axis=0), tgt_base[20:]])
+            t_ext = np.arange(len(q_ext), dtype=float) / FPS
+            q_away = (
+                Rotation.from_euler("z", np.pi) * Rotation.from_quat(q_base[0, 3:7], scalar_first=True)
+            ).as_quat(scalar_first=True)
+
+            # Case A: Turned away for first 75 frames (1.5 s), then locked onto target for 55 frames (1.1 s >= 0.8 s)
+            q_a = q_ext.copy()
+            q_a[:75, 3:7] = q_away
+            np.savez_compressed(npz, qpos=q_a, qvel=qv_ext, time=t_ext, target=tgt_ext)
+            (sim_dir / "shutdown.json").write_text(json.dumps({"frames": len(q_a), "dropped_log_frames": 0}))
+            v_a = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertTrue(v_a["v_vis"]["stages"]["pre_grasp"]["passed"], v_a["v_vis"])
+            self.assertGreaterEqual(v_a["v_vis"]["stages"]["pre_grasp"]["lockon_duration_s"], 0.8)
+
+            # Case B: Turned away until only 10 frames (0.2 s < 0.8 s) before contact -> MUST still FAIL!
+            q_b = q_ext.copy()
+            q_b[:120, 3:7] = q_away
+            np.savez_compressed(npz, qpos=q_b, qvel=qv_ext, time=t_ext, target=tgt_ext)
+            v_b = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_b["v_vis"]["stages"]["pre_grasp"]["passed"], v_b["v_vis"])
+            self.assertLess(v_b["v_vis"]["stages"]["pre_grasp"]["lockon_duration_s"], 0.5)
+
+            # Case C (P1-1): Repeated/paused timestamps cannot satisfy min_lockon_s even if frame count is large
+            t_paused = np.zeros_like(t_ext)
+            t_paused[130:] = np.arange(len(t_ext) - 130, dtype=float) / FPS
+            np.savez_compressed(npz, qpos=q_a, qvel=qv_ext, time=t_paused, target=tgt_ext)
+            v_c = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_c["v_vis"]["stages"]["pre_grasp"]["passed"], v_c["v_vis"])
+            self.assertEqual(v_c["v_vis"]["stages"]["pre_grasp"]["lockon_duration_s"], 0.0)
+
+            # Case D (P1-2): Incidental early 2-frame touch with 2 mm nudge while visible followed by
+            # 1.56 s turned away before a genuine V2-passing causal lift MUST pass V2 yet FAIL V_vis!
+            m_d = mujoco.MjModel.from_xml_path(str(sim_dir / "scene.xml"))
+            d_d = mujoco.MjData(m_d)
+            mug_j = int(m_d.joint("ceramic_mug_free").qposadr[0])
+            n_d = 170
+            q_d = np.repeat(q_base[:1], n_d, axis=0)
+            qv_d = np.zeros((n_d, qv_base.shape[1]), dtype=float)
+            tgt_d = np.repeat(tgt_base[:1], n_d, axis=0)
+            t_d = np.arange(n_d, dtype=float) / FPS
+            d_d.qpos[:] = q_base[0]
+            mujoco.mj_forward(m_d, d_d)
+            # Offset pelvis so right_palm sits right on the mug surface (genuine effector contact)
+            touch_offset = q_base[0, mug_j : mug_j + 3] - d_d.site("right_palm").xpos
+            # Frames 50..51: brief incidental touch + 2 mm nudge while facing mug
+            q_d[50:52, 0:3] = q_base[0, 0:3] + touch_offset
+            q_d[50:52, mug_j + 2] += 0.002
+            # Frames 52..129 (1.56 s): withdraw and face 180 deg away (blind!)
+            q_d[52:130, 3:7] = q_away
+            # Frames 130..169: genuine smooth V2-passing causal lift (+0.08 m at 0.2 m/s) with sustained contact
+            for k in range(130, n_d):
+                frac = min(1.0, (k - 130) / 20.0)
+                lift_now = 0.08 * frac
+                q_d[k, 0:3] = q_base[0, 0:3] + touch_offset + np.array([0.0, 0.0, lift_now])
+                q_d[k, mug_j : mug_j + 3] = q_base[0, mug_j : mug_j + 3] + np.array([0.0, 0.0, lift_now])
+            np.savez_compressed(npz, qpos=q_d, qvel=qv_d, time=t_d, target=tgt_d)
+            (sim_dir / "shutdown.json").write_text(json.dumps({"frames": n_d, "dropped_log_frames": 0}))
+            v_d = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertTrue(v_d["v2_process"]["passed"], v_d["v2_process"])
+            self.assertFalse(v_d["v_vis"]["stages"]["pre_grasp"]["passed"], v_d["v_vis"])
+
+            # Case E (P1-2 tight window): Disconnected touch at frames 125..126 + 3 blind frames 127..129
+            # right before causal lift at 130 MUST still anchor onset to 130 and FAIL V_vis!
+            q_e = q_d.copy()
+            q_e[:125, 3:7] = q_base[0, 3:7]
+            q_e[50:52] = q_base[0]
+            q_e[125:127, 0:3] = q_base[0, 0:3] + touch_offset
+            q_e[125:127, mug_j + 2] += 0.002
+            q_e[127:130, 0:3] = q_base[0, 0:3]
+            q_e[127:130, 3:7] = q_away
+            np.savez_compressed(npz, qpos=q_e, qvel=qv_d, time=t_d, target=tgt_d)
+            v_e = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertTrue(v_e["v2_process"]["passed"], v_e["v2_process"])
+            self.assertFalse(v_e["v_vis"]["stages"]["pre_grasp"]["passed"], v_e["v_vis"])
+
+            # Case F (P1-2 fallback gap): Disconnected touch at 123..128 (12 mm horizontal nudge) ->
+            # blind turn at 129 -> unaided rise starting at 131 (first_m ~ 143) MUST FAIL V_vis!
+            q_f = np.repeat(q_base[:1], n_d, axis=0)
+            q_f[123:129, 0:3] = q_base[0, 0:3] + touch_offset
+            for k in range(123, 129):
+                q_f[k, mug_j] = q_base[0, mug_j] + 0.012 * ((k - 122) / 6.0)
+            q_f[129:, mug_j] = q_base[0, mug_j] + 0.012
+            q_f[129:, 3:7] = q_away
+            for k in range(131, n_d):
+                frac = min(1.0, (k - 131) / 20.0)
+                q_f[k, mug_j + 2] = q_base[0, mug_j + 2] + 0.08 * frac
+            np.savez_compressed(npz, qpos=q_f, qvel=qv_d, time=t_d, target=tgt_d)
+            v_f = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_f["v_vis"]["stages"]["pre_grasp"]["passed"], v_f["v_vis"])
+
 
 if __name__ == "__main__":
     unittest.main()

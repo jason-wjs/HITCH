@@ -146,9 +146,70 @@ class DualTrackDataTests(unittest.TestCase):
             val = validate_lerobot_dataset(out_dir)
             self.assertTrue(val["valid"], val["errors"])
             self.assertTrue((out_dir / "meta" / "episodes_stats.jsonl").is_file())
+            self.assertTrue((out_dir / "meta" / "modality.json").is_file())
             self.assertEqual(info["features"]["action.joint"]["shape"], [43])
+            self.assertEqual(info["features"]["action.ref"]["shape"], [49])
             self.assertLess(val["max_dead_time_ratio"], 0.05)
             self.assertLessEqual(val["max_sync_error_ms"], 50.0)
+
+            # Verify ref-only export sets canonical action to 49-D and validates cleanly
+            out_ref = root / "lerobot_ref"
+            info_ref = export_lerobot_dataset(
+                [{"sim_dir": sim_dir, "task": "Pick up the red ceramic mug.", "hand": "revo2", "camera": "zed_mini"}],
+                out_ref,
+                fps=20,
+                action_space="ref",
+                excise_dead_time=True,
+                visual_dr=True,
+            )
+            self.assertEqual(info_ref["features"]["action"]["shape"], [49])
+            val_ref = validate_lerobot_dataset(out_ref)
+            self.assertTrue(val_ref["valid"], val_ref["errors"])
+
+    def test_ego_proprio_invariant_to_world_xy_and_yaw_and_ref_action_roundtrip(self):
+        from scipy.spatial.transform import Rotation
+
+        from wbc.data.recorder import decode_ref_chunk, ego_proprio_state, encode_ref_action
+
+        qadr = np.arange(7, 36, dtype=int)
+        vadr = np.arange(6, 35, dtype=int)
+        q1 = np.zeros(36, dtype=np.float64)
+        q1[:3] = [0.2, -0.5, 0.74]
+        q1[3:7] = Rotation.from_euler("xyz", [0.05, -0.08, 0.3]).as_quat(scalar_first=True)
+        q1[7:] = np.linspace(-0.2, 0.2, 29)
+        qv = np.zeros(35, dtype=np.float64)
+        qv[3:6] = [0.1, -0.2, 0.3]
+        qv[6:] = np.linspace(-0.1, 0.1, 29)
+        hand_q = np.linspace(0.0, 0.5, 14, dtype=np.float32)
+
+        # Shift world XY by (+12.5, -8.3) and rotate world yaw by +137 deg (keep same roll/pitch!)
+        q2 = q1.copy()
+        q2[0] += 12.5
+        q2[1] -= 8.3
+        q2[3:7] = (Rotation.from_euler("z", np.deg2rad(137.0)) * Rotation.from_quat(q1[3:7], scalar_first=True)).as_quat(
+            scalar_first=True
+        )
+        s1 = ego_proprio_state(q1, qv, 0, 0, qadr, vadr, hand_q)
+        s2 = ego_proprio_state(q2, qv, 0, 0, qadr, vadr, hand_q)
+        self.assertEqual(s1.shape, (79,))
+        np.testing.assert_allclose(s1, s2, atol=1e-5)
+
+        # Round-trip encode/decode 49-D ego-centric reference action
+        p0, r0 = q1[:3].copy(), q1[3:7].copy()
+        p1 = p0 + np.array([0.04, -0.02, 0.01])
+        r1 = Rotation.from_euler("xyz", [0.03, -0.06, 0.45]).as_quat(scalar_first=True)
+        h_cmd = np.linspace(0.1, 0.9, 14, dtype=np.float32)
+        act = encode_ref_action(p0, r0, p1, r1, q1[7:], h_cmd)
+        self.assertEqual(act.shape, (49,))
+        ref_p, ref_q, ref_j, ref_h = decode_ref_chunk(act[None, :], p0, r0)
+        np.testing.assert_allclose(ref_p[0], p1, atol=1e-4)
+        np.testing.assert_allclose(
+            Rotation.from_quat(ref_q[0], scalar_first=True).as_matrix(),
+            Rotation.from_quat(r1, scalar_first=True).as_matrix(),
+            atol=1e-4,
+        )
+        np.testing.assert_allclose(ref_j[0], q1[7:], atol=1e-5)
+        np.testing.assert_allclose(ref_h[0], h_cmd, atol=1e-5)
 
     def test_track2_fast_rua_export_enforces_visual_only_disjoint_split_and_dpo(self):
         with tempfile.TemporaryDirectory() as tmp:
