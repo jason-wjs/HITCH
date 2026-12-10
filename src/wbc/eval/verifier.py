@@ -243,8 +243,8 @@ def resolve_target_geoms(
     if not root_bodies and target_bid > 0:
         root_bodies.add(target_bid)
         parent_bid = int(model.body_parentid[target_bid])
-        # Only climb to a geom-free parent container when scene_targets did not name an explicit semantic body
-        if not scene_targets and parent_bid > 0 and int(model.body_geomnum[parent_bid]) == 0:
+        # Climb to a geom-free parent container only when no explicit semantic body resolved for this target
+        if parent_bid > 0 and int(model.body_geomnum[parent_bid]) == 0:
             root_bodies.add(parent_bid)
     if root_bodies:
         sub: set[int] = set()
@@ -754,7 +754,6 @@ def verify(
         elif model.geom_type[target_gid] == mujoco.mjtGeom.mjGEOM_CYLINDER:
             half_xyz = np.array([float(half_xyz[0]), float(half_xyz[0]), float(half_xyz[1])])
 
-    contact_stride = max(1, n // 400)  # dense enough (<=0.1s) while keeping verification <0.3s
     target_contact_gids: list[int] = []
     if target_gid is not None:
         target_contact_gids = resolve_target_geoms(
@@ -777,7 +776,7 @@ def verify(
                 t_c = data.geom_xpos[target_contact_gids]
                 e_c = data.geom_xpos[all_allowed]
                 cdist = np.linalg.norm(t_c[:, None, :] - e_c[None, :, :], axis=-1)
-                if bool(np.any(cdist <= pair_thresh)) or i % contact_stride == 0 or i == n - 1:
+                if bool(np.any(cdist <= pair_thresh)):
                     effector_dist[i] = min(
                         mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
                         for tg in target_contact_gids
@@ -791,15 +790,6 @@ def verify(
                 shift = float(np.linalg.norm(pos - distractor_start[dname]))
                 if shift > distractor_max_shift[dname]:
                     distractor_max_shift[dname] = shift
-
-    # Forward-fill non-broadphase distant frames cleanly (all near-contact frames already computed at stride=1!)
-    if target_gid is not None and contact_stride > 1:
-        last_val = effector_dist[0]
-        for i in range(n):
-            if np.isfinite(effector_dist[i]):
-                last_val = effector_dist[i]
-            else:
-                effector_dist[i] = last_val
 
     # V1: Goal State
     goal = spec.goal
@@ -1055,15 +1045,8 @@ def verify(
                         oc = data.geom_xpos[og_c]
                         ec = data.geom_xpos[all_allowed]
                         cdist = np.linalg.norm(oc[:, None, :] - ec[None, :, :], axis=-1)
-                        if bool(np.any(cdist <= o_pair_thresh)) or i % contact_stride == 0 or i == n - 1:
+                        if bool(np.any(cdist <= o_pair_thresh)):
                             o_dist[i] = min(mujoco.mj_geomDistance(model, data, tg, g, 0.25, None) for tg in og_c for g in all_allowed)
-                if contact_stride > 1:
-                    lv = o_dist[0]
-                    for i in range(n):
-                        if np.isfinite(o_dist[i]):
-                            lv = o_dist[i]
-                        else:
-                            o_dist[i] = lv
                 o_in_contact = o_dist <= contact_dist
                 o_disp = np.linalg.norm(o_pos - o_pos[0], axis=1)
                 o_dt = np.maximum(np.diff(time), 1e-4)
