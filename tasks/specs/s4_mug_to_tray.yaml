@@ -1,0 +1,58 @@
+# Scalability Probe S4: Declarative TaskSpec with custom object + distractor + destination mat.
+# Added with ZERO edits to verifier, recorder, or exporter core code.
+schema_version: 1
+task_id: s4_custom_mug_lift_v1
+lmc:
+  L: L1
+  M: M2
+  C: C1
+instruction_template: >-
+  Pick up the {item_label} from the table and lift it at least {min_lift_cm:.0f} cm above the tabletop,
+  holding steady for {hold_s:.1f} s without disturbing the nearby bottle.
+objects:
+  target: ceramic_mug
+  label: red ceramic mug
+  distractors:
+    - green_bottle
+goal:
+  predicate: lifted_hold
+  min_lift_m: 0.05
+  hold_s: 0.5
+contact_policy:
+  allowed_modes: ["finger_pad", "palm"]
+  min_contact_s: 0.12
+  contact_dist_m: 0.02
+  max_object_speed_m_s: 2.0
+  max_distractor_shift_m: 0.05
+visibility_policy:
+  min_visible_px: 50
+  central_margin: 0.02
+  min_valid_depth_ratio: 0.25
+robustness:
+  mass_scale: [0.8, 1.2]
+  friction_scale: [0.8, 1.2]
+scene_config:
+  table_xy: [0.58, 0.0]
+  table_half_xy: [0.24, 0.40]
+  table_height: 0.72
+  object_jitter_m: 0.02
+  objects:
+    - name: ceramic_mug
+      type: cylinder
+      size: [0.036, 0.055]
+      mass: 0.22
+      rel_xy: [-0.10, -0.10]
+      rgba: [0.85, 0.14, 0.14, 1.0]
+      friction: [0.8, 0.01, 0.0001]
+    - name: green_bottle
+      type: cylinder
+      size: [0.030, 0.085]
+      mass: 0.25
+      rel_xy: [-0.08, 0.18]
+      rgba: [0.14, 0.65, 0.22, 1.0]
+      friction: [0.7, 0.01, 0.0001]
+  destination:
+    type: mat
+    rel_xy: [-0.08, 0.04]
+    half_xy: [0.08, 0.08]
+    rgba: [0.15, 0.55, 0.85, 1.0]
