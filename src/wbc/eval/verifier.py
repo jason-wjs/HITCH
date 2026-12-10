@@ -170,13 +170,14 @@ def _resolve_geom_from_targets(model: mujoco.MjModel, targets: dict, role: str) 
                 if int(model.geom_bodyid[g]) in sub:
                     return int(g)
     art = targets.get("articulated")
+    role_low = (role or "").lower()
     if isinstance(art, dict) and (
         not role
         or role == art.get("joint")
         or role == art.get("body")
-        or role in (art.get("category") or "").lower()
-        or role in (art.get("lang") or "").lower()
-        or role in ("drawer", "cabinet", "door")
+        or role_low in (art.get("category") or "").lower()
+        or role_low in (art.get("lang") or "").lower()
+        or role_low in ("drawer", "cabinet", "door", "sidetable", "box")
     ):
         for gname in art.get("geoms") or []:
             gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)

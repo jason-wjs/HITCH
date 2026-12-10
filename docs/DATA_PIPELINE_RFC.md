@@ -51,14 +51,14 @@ Layered deterministic `verdict.json`:
 
 ## 3. Phase 3A Acceptance Gate (LocoManiLab Evaluation Suite)
 
-Core 5 + 1 Held-Out Suite on `g1_revo2_zedmini` (from official 239-task LocoManiLab catalog):
-- **T1** (`L2/M2/C0`): `IThorKitchenApproachTableAndLiftApple_scene13` (approach + 30 cm / 1 s lift)
-- **T2** (`L2/M1/C1`): `IThorBedroomApproachDeskAndPutCanInBasket_scene329` (approach + grasp + observe basket + place)
-- **T3** (`L2/M1-M2/C2`): `IThorBedroomApproachDeskAndPutCanThenBoxedFoodInBasket_scene329` (multi-object sequential PnP)
-- **T4** (`L2/M3/C0`): `IThorKitchenOpenDrawer_scene13` / `IThorKitchenApproachDrawerAndOpen_scene13` (articulated drawer pull)
-- **T5** (`L2/M2/C2`): `IThorKitchenPickAppleAndTurnToTrash_scene13` (grasp + 180° turn + re-observe trash can + drop)
-- **T6 (Held-Out, 0 framework edits)**: `IThorBedroomApproachDeskAndPutBoxedFoodInBasket_scene329`
-- **HEFT Envelope Boundary Probes**: `IThorKitchenApproachCabinetAndOpen_scene13` & low-pose floor/box-flap tasks.
+Core 5 + Held-Out Suite on `g1_revo2_zedmini` (from locally cached official LocoManiLab `FloorPlan13` Kitchen + `FloorPlan329` Bedroom catalog):
+- **T1** (`L2/M2/C0`): `IThorKitchenApproachTableAndLiftApple_scene13` (mobile approach + precision Revo2 scoop grasp + 30 cm / 1 s lift)
+- **T2** (`L2/M3/C0`): `IThorKitchenApproachDrawerAndOpen_scene13` (mobile approach + articulated slide-drawer pull)
+- **T3** (`L1/M3/C0`): `IThorKitchenCloseDrawer_scene13` (articulated slide-drawer push + hold)
+- **T4** (`L0/M3/C0`): `IThorKitchenOpenDrawer_scene13` (articulated slide-drawer pull + hold)
+- **T5** (`L2/M2/C2`): `IThorKitchenPickAppleAndTurnToTrash_scene13` (grasp + 180° turn + active re-observe trash can + drop)
+- **T6 / T6b (Held-Out, 0 framework edits)**: `IThorKitchenApproachDrawerAndClose_scene13` (mobile approach + slide push) & `IThorBedroomCloseDrawer_scene329` (cross-room Bedroom bedside drawer)
+- **HEFT + Revo2 Envelope Boundary Probes (E2)**: `IThorBedroomApproachStorageAndCloseBoxFlap_scene329` (floor flap `z=0.287 m`, hard reach limit), `IThorKitchenApproachCabinetAndOpen_scene13` (low squat `z=0.55 m` hinge sweep), and `IThorBedroomApproachDeskAndPutCanInBasket_scene329` (low desk `z=0.62 m` + Ø 7.5 cm smooth cylinder vs Revo2 aperture margin).
 
 12 Hard Criteria (**A1–E2**):
 - **A1–A3**: Staged continuous `V_vis` fail-closed + 3 new adversarial tests; arc-length retiming + `V_pace`; 4-field provenance + 0% privileged leak into Track 2 SFT.

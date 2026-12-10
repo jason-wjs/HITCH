@@ -367,6 +367,8 @@ def synthesize_teacher(
 
     history: list[dict] = []
     prev_code = out_teacher.read_text() if out_teacher.is_file() else ""
+    best_code = prev_code
+    best_passed_count = -1
     last_diag = ""
     converged = False
 
@@ -379,7 +381,11 @@ def synthesize_teacher(
             PRIMITIVES_API_DOC,
             "Return ONLY one ```python ... ``` code block containing the complete module.",
         ]
-        if prev_code:
+        if best_code and best_passed_count > 0:
+            prompt_parts.append(
+                f"Best script so far (passed {best_passed_count}/{len(verify_episodes)} verify episodes — preserve what works and ONLY make a targeted fix for the failing episode!):\n```python\n{best_code}\n```"
+            )
+        elif prev_code:
             prompt_parts.append(f"Previous script (iteration {it - 1}):\n```python\n{prev_code}\n```")
         if last_diag:
             prompt_parts.append(f"Previous evaluation failure diagnostic (fix ALL listed failure_reasons):\n{last_diag}")
@@ -390,6 +396,7 @@ def synthesize_teacher(
 
         iter_runs = []
         all_ok = True
+        passed_count = 0
         diags = []
         for ep_idx in verify_episodes:
             res = run_teacher_episode(
@@ -401,6 +408,8 @@ def synthesize_teacher(
             )
             vs = res.get("verdict_summary") or {}
             ok = bool(vs.get("passed_vla"))
+            if ok:
+                passed_count += 1
             iter_runs.append(
                 {
                     "episode_idx": ep_idx,
@@ -419,11 +428,16 @@ def synthesize_teacher(
                 else:
                     diags.append(f"episode_idx={ep_idx} crashed: {res.get('error')}")
                 break  # fail-fast on first failing seed to save compute
-        history.append({"iteration": it, "all_passed": all_ok, "runs": iter_runs})
+        if passed_count > best_passed_count:
+            best_passed_count = passed_count
+            best_code = code
+        history.append({"iteration": it, "all_passed": all_ok, "passed_count": passed_count, "runs": iter_runs})
         last_diag = "\n---\n".join(diags)
         if all_ok:
             converged = True
             break
+    if not converged and best_code and best_passed_count > 0:
+        out_teacher.write_text(best_code)
 
     report = {
         "task_id": task_id,

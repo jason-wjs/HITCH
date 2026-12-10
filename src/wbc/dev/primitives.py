@@ -676,16 +676,32 @@ class SemiPrivilegedEnv:
             art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
         elif is_slide_push:
             p_cur = self._palm_obs(side)
-            total_disp = float(np.clip(abs(delta_q) + 0.05, 0.14, 0.26))
+            total_disp = float(np.clip(abs(delta_q) + 0.05, 0.14, 0.24))
             push_end = p_cur + (-pull_obs) * total_disp
-            push_end[0] = min(0.49, float(push_end[0]))
+            if float(push_end[0]) > 0.42:
+                # Mirror of stepback pull: push smoothly forward within 0.42 m reach, then gentle step-in if needed
+                push_end[0] = 0.42
             wps_push = retime_waypoints(p_cur, [{"position": push_end.tolist(), "orientation": orient_h}], ref_speed_m_s=0.18, min_dur_s=0.8)
             push_req: dict[str, Any] = {"hands": {side: {"waypoints": wps_push}}, "wait_s": 1.1}
-            if push_end[0] > 0.39:
+            if push_end[0] > 0.37:
                 push_req["torso"] = {"pitch_deg": 15, "yaw_deg": 0}
                 push_req["body_duration_s"] = 1.0
             res = self.execute(push_req, stage_id=f"{stage_id}:push")
             art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+            if art_after["open_fraction"] > max(0.12, target_fraction + 0.10) and not self.is_terminal():
+                # Short forward follow-through step while keeping fist against drawer face
+                rem_push = float(np.clip(abs(art_after["qpos"] - target_q) + 0.04, 0.06, 0.16))
+                res = self.execute(
+                    {
+                        "walk": {"target": [round(rem_push, 3), 0.0], "turn_deg": 0},
+                        "torso": {"pitch_deg": 0, "yaw_deg": 0},
+                        "hands": {side: {"follow": "root"}},
+                        "wait_s": 1.1,
+                    },
+                    stage_id=f"{stage_id}:push_stepin",
+                    recovery_trigger="drawer_short_push",
+                )
+                art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
         else:
             pull_wps = []
             if art["type"] == "slide":
