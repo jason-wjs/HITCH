@@ -867,7 +867,7 @@ class SemiPrivilegedEnv:
             ],
             ref_speed_m_s=0.18,
         )
-        has_fingers = bool(getattr(self.oracle.hand, "grips", ()))
+        has_fingers = bool(getattr(self.oracle.hand, "presets", ()))
         l_cmd: dict[str, Any] = {"waypoints": l_acq}
         r_cmd: dict[str, Any] = {"waypoints": r_acq}
         if has_fingers:

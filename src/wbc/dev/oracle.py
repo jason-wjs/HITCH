@@ -361,7 +361,7 @@ class SceneOracle:
 
         geom_hit = np.zeros(1, dtype=np.int32)
         unoccluded = np.zeros(len(pts_world), dtype=bool)
-        valid_target_gids = set(resolve_target_geoms(self.model, gid, self.scene_targets, role))
+        valid_target_gids = set(resolve_target_geoms(self.model, gid, self.targets, role))
         for pi in np.where(in_frame)[0]:
             vec = pts_world[pi] - cam_origin
             dist = float(np.linalg.norm(vec))
@@ -405,7 +405,7 @@ class SceneOracle:
         """Minimum distance (m) from allowed effector geoms to all semantic collision geoms of ``role``."""
         self.sync()
         gid = self.resolve_geom(role)
-        target_gids = resolve_target_geoms(self.model, gid, self.scene_targets, role, collision_only=True)
+        target_gids = resolve_target_geoms(self.model, gid, self.targets, role, collision_only=True)
         sides = (side,) if side in SIDES else SIDES
         gids = [g for s in sides for g in self._allowed_geoms.get(s, ())]
         if not gids or not target_gids:

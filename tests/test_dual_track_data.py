@@ -165,10 +165,17 @@ class DualTrackDataTests(unittest.TestCase):
             ep_python_api = _make_sample_rua_episode(
                 root / "ep_python_api", passed=True, perception_mode="visual_only", tool_surface="python_api", actor_type="llm_python"
             )
+            # P0 re-check: archived python episode that erroneously stamped tool_surface="public_mcp" MUST still be rejected!
+            ep_python_legacy = _make_sample_rua_episode(
+                root / "ep_python_legacy", passed=True, perception_mode="visual_only", tool_surface="public_mcp", actor_type="llm_python"
+            )
+            m_leg = json.loads((ep_python_legacy / "episode.json").read_text())
+            m_leg["interface"] = "python"
+            (ep_python_legacy / "episode.json").write_text(json.dumps(m_leg))
 
             out_dir = root / "fast_rua"
             summary = export_fast_rua_dataset(
-                [{"episode_dir": d} for d in (ep1, ep2, ep_fail, ep_priv, ep_no_verdict, ep_cap_legacy, ep_python_api)],
+                [{"episode_dir": d} for d in (ep1, ep2, ep_fail, ep_priv, ep_no_verdict, ep_cap_legacy, ep_python_api, ep_python_legacy)],
                 out_dir,
                 val_ratio=0.5,
                 seed=0,
@@ -176,7 +183,7 @@ class DualTrackDataTests(unittest.TestCase):
             self.assertEqual(summary["train_episodes"], 1)
             self.assertEqual(summary["val_episodes"], 1)
             self.assertEqual(summary["dpo_candidates"], 1)
-            self.assertEqual(summary["skipped_non_visual"], 3)
+            self.assertEqual(summary["skipped_non_visual"], 4)
             self.assertEqual(summary["skipped_privileged"], 1)
 
             val = validate_fast_rua_dataset(out_dir)

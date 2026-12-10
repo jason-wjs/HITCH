@@ -296,7 +296,7 @@ def make_scene(seed=0):
             "item_height": float(target[2]),
             "destination": facts
             | {
-                "name": fixture["id"],
+                "name": fixture.get("name") or fixture.get("id"),
                 "centre": fixture["pos"][:2],
                 "yaw": fixture["yaw"],
                 "base_z": fixture["pos"][2],

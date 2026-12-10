@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 
 from wbc.coding.antigravity import agy_args, find_agy
 from wbc.coding.broker import RobotBroker
+from wbc.core.jsonhttp import request as http_request
 from wbc.dev.oracle import SceneOracle
 from wbc.dev.primitives import SemiPrivilegedEnv
 from wbc.dev.storyboard import Storyboard, format_failure_diagnostic, storyboard_from_task_spec
@@ -399,6 +400,8 @@ def synthesize_teacher(
     verify_episodes: tuple[int, ...] = (0, 1, 2),
 ) -> dict:
     """Cléo/SimScale-style offline Robot-Dev loop: draft -> test -> diagnose verdict -> refine -> freeze."""
+    if not verify_episodes:
+        raise ValueError("verify_episodes must be non-empty")
     out_teacher = Path(out_teacher).resolve()
     out_teacher.parent.mkdir(parents=True, exist_ok=True)
     root = Path(root).resolve()
@@ -451,7 +454,7 @@ def synthesize_teacher(
                 episode_idx=ep_idx,
             )
             vs = res.get("verdict_summary") or {}
-            ok = bool(vs.get("passed_vla"))
+            ok = bool(res.get("error") is None and vs.get("passed_vla"))
             if ok:
                 passed_count += 1
             iter_runs.append(
@@ -500,19 +503,22 @@ def synthesize_teacher(
 
 
 # ------------------------------------------------------------------ Zero-LLM View-Aware Concurrent Expander
-def _close_active_session(job_dir: Path) -> None:
+def _close_active_session(job_dir: Path, *, unlink_on_error: bool = False) -> None:
     session_file = job_dir / "active_session.json"
     if not session_file.is_file():
         return
+    closed = False
     try:
         info = json.loads(session_file.read_text())
         sess = info.get("session")
         if sess:
-            client.call(sess, "close")
+            http_request(sess.rstrip("/") + "/call", {"op": "close", "args": {}}, timeout=5.0)
+            closed = True
     except Exception:
         pass
-    with suppress(OSError):
-        session_file.unlink()
+    if closed or unlink_on_error:
+        with suppress(OSError):
+            session_file.unlink()
 
 
 def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
@@ -571,7 +577,6 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
             stdout, stderr = proc.communicate(timeout=timeout_s)
             rc = proc.returncode
         except subprocess.TimeoutExpired:
-            _close_active_session(job_dir)
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
             try:
@@ -580,7 +585,7 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-            _close_active_session(job_dir)
+            _close_active_session(job_dir, unlink_on_error=True)
             res = {
                 "id": job_id,
                 "fingerprint": fp,

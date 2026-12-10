@@ -114,6 +114,32 @@ class RobotDevTests(unittest.TestCase):
             finally:
                 srv.close()
 
+    def test_tabletop_pick_destination_name_sibling_geoms_and_empty_verify_guard(self):
+        import mujoco
+
+        from wbc.dev.engine import synthesize_teacher
+        from wbc.eval.verifier import resolve_target_geoms
+        from wbc_link_server.scenes.tabletop_pick import make_scene
+
+        sc = make_scene(seed=0)
+        self.assertTrue(sc["task_spec"]["destination"].get("name"))
+
+        xml = """<mujoco><worldbody>
+          <body name="drawer_root" pos="0 0 1">
+            <body name="drawer_box"><geom name="g_box" type="box" size="0.1 0.1 0.1"/></body>
+            <body name="drawer_handle"><geom name="g_handle" type="box" size="0.02 0.05 0.01"/></body>
+          </body>
+        </worldbody></mujoco>"""
+        m = mujoco.MjModel.from_xml_string(xml)
+        g_box = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "g_box")
+        g_handle = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "g_handle")
+        resolved = resolve_target_geoms(m, g_box, collision_only=True)
+        self.assertIn(g_box, resolved)
+        self.assertIn(g_handle, resolved)
+
+        with tempfile.TemporaryDirectory() as td, self.assertRaises(ValueError):
+            synthesize_teacher("T", Path(td) / "t.py", Path(td) / "r", verify_episodes=())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -216,22 +216,40 @@ def resolve_target_geoms(
 ) -> list[int]:
     """Return all semantic geoms for ``target_gid``/``role`` without matching unrelated ``worldbody`` geoms."""
     gids: set[int] = {int(target_gid)}
+    root_bodies: set[int] = set()
     if scene_targets:
         objs = scene_targets.get("objects") or {}
         if role and role in objs:
-            for gname in objs[role].get("geoms") or []:
+            entry = objs[role]
+            for gname in entry.get("geoms") or []:
                 g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
                 if g >= 0:
                     gids.add(int(g))
+            if entry.get("body"):
+                rb = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, str(entry["body"]))
+                if rb > 0:
+                    root_bodies.add(int(rb))
         art = scene_targets.get("articulated")
         if isinstance(art, dict) and (not role or role in (art.get("joint"), art.get("body")) or role.lower() in (art.get("category") or "").lower()):
             for gname in art.get("geoms") or []:
                 g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
                 if g >= 0:
                     gids.add(int(g))
+            if art.get("body"):
+                rb = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, str(art["body"]))
+                if rb > 0:
+                    root_bodies.add(int(rb))
     target_bid = int(model.geom_bodyid[target_gid])
     if target_bid > 0:
-        sub = _subtree_bodies(model, target_bid)
+        root_bodies.add(target_bid)
+        parent_bid = int(model.body_parentid[target_bid])
+        # If target_bid's parent is a geom-free semantic container body (not worldbody), include sibling child geoms too
+        if parent_bid > 0 and int(model.body_geomnum[parent_bid]) == 0:
+            root_bodies.add(parent_bid)
+    if root_bodies:
+        sub: set[int] = set()
+        for rb in root_bodies:
+            sub.update(_subtree_bodies(model, rb))
         for g in range(model.ngeom):
             if int(model.geom_bodyid[g]) in sub:
                 gids.add(int(g))
@@ -517,18 +535,23 @@ def inspect_provenance(episode_dir: Path | None, ep_meta: dict) -> dict:
                     if rsurf != "public_mcp":
                         all_requests_public = False
 
-    forbidden_surfaces = {"privileged_teacher", "cap_internal"}
+    ep_iface = ep_meta.get("interface")
+    ep_actor = str(ep_meta.get("actor_type") or "")
+    forbidden_surfaces = {"privileged_teacher", "cap_internal", "python_api"}
     forbidden_execs = {"robot_dev_teacher", "semi_privileged_teacher", "cap", "cap_visual", "visual_cap"}
+    non_mcp_iface = (ep_iface is not None and str(ep_iface) != "mcp") or ("python" in ep_actor.lower()) or ("cap" in ep_actor.lower())
     has_privileged = bool(
-        (surfaces & forbidden_surfaces)
+        (surfaces & {"privileged_teacher", "cap_internal"})
         or execution_mode in forbidden_execs
         or perception_mode == "privileged_teacher"
     )
-    # Strict allowlist: episode metadata MUST declare public_mcp + visual_only, and robot.jsonl MUST exist
-    # with >=1 decision row where EVERY decision row explicitly declares tool_surface == "public_mcp".
+    # Strict allowlist: episode metadata MUST declare public_mcp + visual_only (and never python/cap interface/actor),
+    # and robot.jsonl MUST exist with >=1 decision row where EVERY decision row explicitly declares tool_surface == "public_mcp".
     requests_ok = (has_robot_log and request_count > 0 and all_requests_public) if episode_dir is not None else True
     all_turns_public_mcp = bool(
         (not has_privileged)
+        and (not non_mcp_iface)
+        and (not (surfaces & forbidden_surfaces))
         and perception_mode == "visual_only"
         and ep_surface == "public_mcp"
         and requests_ok
@@ -743,12 +766,17 @@ def verify(
             target_pos[i] = data.geom_xpos[target_gid]
             rot_z = np.abs(data.geom_xmat[target_gid].reshape(3, 3)[2])
             lowest_z[i] = target_pos[i, 2] - float(rot_z @ half_xyz)
-            if (i % contact_stride == 0 or i == n - 1) and all_allowed:
-                effector_dist[i] = min(
-                    mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
-                    for tg in target_contact_gids
-                    for gid in all_allowed
-                )
+            if all_allowed:
+                # Full-resolution (stride=1) exact contact whenever any effector geom is within broadphase radius of target
+                t_c = data.geom_xpos[target_contact_gids]
+                e_c = data.geom_xpos[all_allowed]
+                min_center_d = float(np.min(np.linalg.norm(t_c[:, None, :] - e_c[None, :, :], axis=-1)))
+                if min_center_d <= 0.45 or i % contact_stride == 0 or i == n - 1:
+                    effector_dist[i] = min(
+                        mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
+                        for tg in target_contact_gids
+                        for gid in all_allowed
+                    )
         for dname, dgid in distractor_gids.items():
             pos = data.geom_xpos[dgid].copy()
             if i == 0:
@@ -758,21 +786,8 @@ def verify(
                 if shift > distractor_max_shift[dname]:
                     distractor_max_shift[dname] = shift
 
-    # Refine first-contact boundary at full resolution (stride=1) before forward-filling
-    if target_gid is not None and contact_stride > 1 and all_allowed:
-        cp_dist = float(spec.contact_policy.get("contact_dist_m", 0.02))
-        sampled_hits = np.where(np.isfinite(effector_dist) & (effector_dist <= cp_dist))[0]
-        if len(sampled_hits) > 0:
-            first_hit = int(sampled_hits[0])
-            for fi in range(max(0, first_hit - contact_stride), first_hit):
-                if not np.isfinite(effector_dist[fi]):
-                    data.qpos[:] = qpos_log[fi]
-                    mujoco.mj_kinematics(model, data)
-                    effector_dist[fi] = min(
-                        mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
-                        for tg in target_contact_gids
-                        for gid in all_allowed
-                    )
+    # Forward-fill non-broadphase distant frames cleanly (all near-contact frames already computed at stride=1!)
+    if target_gid is not None and contact_stride > 1:
         last_val = effector_dist[0]
         for i in range(n):
             if np.isfinite(effector_dist[i]):
@@ -1028,8 +1043,11 @@ def verify(
                     data.qpos[:] = qpos_log[i]
                     mujoco.mj_kinematics(model, data)
                     o_pos[i] = data.geom_xpos[og]
-                    if (i % contact_stride == 0 or i == n - 1) and all_allowed:
-                        o_dist[i] = min(mujoco.mj_geomDistance(model, data, tg, g, 0.25, None) for tg in og_c for g in all_allowed)
+                    if all_allowed:
+                        oc = data.geom_xpos[og_c]
+                        ec = data.geom_xpos[all_allowed]
+                        if float(np.min(np.linalg.norm(oc[:, None, :] - ec[None, :, :], axis=-1))) <= 0.45 or i % contact_stride == 0 or i == n - 1:
+                            o_dist[i] = min(mujoco.mj_geomDistance(model, data, tg, g, 0.25, None) for tg in og_c for g in all_allowed)
                 if contact_stride > 1:
                     lv = o_dist[0]
                     for i in range(n):
@@ -1037,8 +1055,19 @@ def verify(
                             lv = o_dist[i]
                         else:
                             o_dist[i] = lv
-                o_hits = np.where(o_dist <= contact_dist)[0]
-                o_contact_ok = bool(len(o_hits) / FPS >= min_contact_s)
+                o_in_contact = o_dist <= contact_dist
+                o_disp = np.linalg.norm(o_pos - o_pos[0], axis=1)
+                o_dt = np.maximum(np.diff(time), 1e-4)
+                o_spd = np.linalg.norm(np.diff(o_pos, axis=0), axis=1) / o_dt
+                o_causal = o_in_contact & ((o_disp >= 0.01) | np.r_[False, o_spd > 0.03])
+                o_moved = o_disp >= 0.02
+                o_contact_ok = False
+                if np.any(o_moved):
+                    fm = int(np.argmax(o_moved))
+                    w_lo, w_hi = max(0, fm - int(0.4 * FPS)), min(n, fm + int(0.6 * FPS))
+                    w_s = float(np.sum(o_in_contact[w_lo:w_hi])) / FPS
+                    o_contact_ok = bool(w_s >= min(min_contact_s, 0.08) and float(np.sum(o_causal)) / FPS >= min_contact_s)
+                o_hits = np.where(o_in_contact)[0]
                 o_onset = int(o_hits[0]) if len(o_hits) > 0 else (n - 1)
                 if len(o_hits) == 0 or o_onset == 0:
                     o_vis = {"passed": False, "reason": "no_pre_contact_window"}
