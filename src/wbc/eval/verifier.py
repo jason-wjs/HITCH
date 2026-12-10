@@ -240,11 +240,11 @@ def resolve_target_geoms(
                 if rb > 0:
                     root_bodies.add(int(rb))
     target_bid = int(model.geom_bodyid[target_gid])
-    if target_bid > 0:
+    if not root_bodies and target_bid > 0:
         root_bodies.add(target_bid)
         parent_bid = int(model.body_parentid[target_bid])
-        # If target_bid's parent is a geom-free semantic container body (not worldbody), include sibling child geoms too
-        if parent_bid > 0 and int(model.body_geomnum[parent_bid]) == 0:
+        # Only climb to a geom-free parent container when scene_targets did not name an explicit semantic body
+        if not scene_targets and parent_bid > 0 and int(model.body_geomnum[parent_bid]) == 0:
             root_bodies.add(parent_bid)
     if root_bodies:
         sub: set[int] = set()
@@ -539,18 +539,20 @@ def inspect_provenance(episode_dir: Path | None, ep_meta: dict) -> dict:
     ep_actor = str(ep_meta.get("actor_type") or "")
     forbidden_surfaces = {"privileged_teacher", "cap_internal", "python_api"}
     forbidden_execs = {"robot_dev_teacher", "semi_privileged_teacher", "cap", "cap_visual", "visual_cap"}
-    non_mcp_iface = (ep_iface is not None and str(ep_iface) != "mcp") or ("python" in ep_actor.lower()) or ("cap" in ep_actor.lower())
+    mcp_iface_ok = (ep_iface == "mcp") if episode_dir is not None else (ep_iface in (None, "mcp"))
+    actor_ok = (ep_actor == "llm_mcp" or (not ep_actor and execution_mode == "llm")) and ("python" not in ep_actor.lower()) and ("cap" not in ep_actor.lower())
     has_privileged = bool(
         (surfaces & {"privileged_teacher", "cap_internal"})
         or execution_mode in forbidden_execs
         or perception_mode == "privileged_teacher"
     )
-    # Strict allowlist: episode metadata MUST declare public_mcp + visual_only (and never python/cap interface/actor),
+    # Strict allowlist: episode metadata MUST declare interface=="mcp", public_mcp, visual_only, and LLM actor,
     # and robot.jsonl MUST exist with >=1 decision row where EVERY decision row explicitly declares tool_surface == "public_mcp".
     requests_ok = (has_robot_log and request_count > 0 and all_requests_public) if episode_dir is not None else True
     all_turns_public_mcp = bool(
         (not has_privileged)
-        and (not non_mcp_iface)
+        and mcp_iface_ok
+        and actor_ok
         and (not (surfaces & forbidden_surfaces))
         and perception_mode == "visual_only"
         and ep_surface == "public_mcp"
@@ -759,6 +761,10 @@ def verify(
             model, target_gid, scene_targets, target_name, collision_only=True
         )
 
+    t_rbound = np.asarray(model.geom_rbound[target_contact_gids], dtype=float) if target_contact_gids else np.zeros(0)
+    e_rbound = np.asarray(model.geom_rbound[all_allowed], dtype=float) if all_allowed else np.zeros(0)
+    pair_thresh = (t_rbound[:, None] + e_rbound[None, :] + 0.08) if (len(t_rbound) and len(e_rbound)) else None
+
     for i in range(n):
         data.qpos[:] = qpos_log[i]
         mujoco.mj_kinematics(model, data)
@@ -766,12 +772,12 @@ def verify(
             target_pos[i] = data.geom_xpos[target_gid]
             rot_z = np.abs(data.geom_xmat[target_gid].reshape(3, 3)[2])
             lowest_z[i] = target_pos[i, 2] - float(rot_z @ half_xyz)
-            if all_allowed:
-                # Full-resolution (stride=1) exact contact whenever any effector geom is within broadphase radius of target
+            if all_allowed and pair_thresh is not None:
+                # Exact bounding-sphere broadphase (triangle inequality): stride=1 whenever spheres could be within 8 cm
                 t_c = data.geom_xpos[target_contact_gids]
                 e_c = data.geom_xpos[all_allowed]
-                min_center_d = float(np.min(np.linalg.norm(t_c[:, None, :] - e_c[None, :, :], axis=-1)))
-                if min_center_d <= 0.45 or i % contact_stride == 0 or i == n - 1:
+                cdist = np.linalg.norm(t_c[:, None, :] - e_c[None, :, :], axis=-1)
+                if bool(np.any(cdist <= pair_thresh)) or i % contact_stride == 0 or i == n - 1:
                     effector_dist[i] = min(
                         mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
                         for tg in target_contact_gids
@@ -1039,14 +1045,17 @@ def verify(
                 og_c = resolve_target_geoms(model, og, scene_targets, obj_r, collision_only=True)
                 o_pos = np.zeros((n, 3))
                 o_dist = np.full(n, np.inf)
+                og_rbound = np.asarray(model.geom_rbound[og_c], dtype=float)
+                o_pair_thresh = (og_rbound[:, None] + e_rbound[None, :] + 0.08) if len(e_rbound) else None
                 for i in range(n):
                     data.qpos[:] = qpos_log[i]
                     mujoco.mj_kinematics(model, data)
                     o_pos[i] = data.geom_xpos[og]
-                    if all_allowed:
+                    if all_allowed and o_pair_thresh is not None:
                         oc = data.geom_xpos[og_c]
                         ec = data.geom_xpos[all_allowed]
-                        if float(np.min(np.linalg.norm(oc[:, None, :] - ec[None, :, :], axis=-1))) <= 0.45 or i % contact_stride == 0 or i == n - 1:
+                        cdist = np.linalg.norm(oc[:, None, :] - ec[None, :, :], axis=-1)
+                        if bool(np.any(cdist <= o_pair_thresh)) or i % contact_stride == 0 or i == n - 1:
                             o_dist[i] = min(mujoco.mj_geomDistance(model, data, tg, g, 0.25, None) for tg in og_c for g in all_allowed)
                 if contact_stride > 1:
                     lv = o_dist[0]
@@ -1059,13 +1068,14 @@ def verify(
                 o_disp = np.linalg.norm(o_pos - o_pos[0], axis=1)
                 o_dt = np.maximum(np.diff(time), 1e-4)
                 o_spd = np.linalg.norm(np.diff(o_pos, axis=0), axis=1) / o_dt
-                o_causal = o_in_contact & ((o_disp >= 0.01) | np.r_[False, o_spd > 0.03])
+                o_moving = np.r_[False, o_spd > 0.03]
+                o_causal = o_in_contact & o_moving
                 o_moved = o_disp >= 0.02
                 o_contact_ok = False
                 if np.any(o_moved):
                     fm = int(np.argmax(o_moved))
                     w_lo, w_hi = max(0, fm - int(0.4 * FPS)), min(n, fm + int(0.6 * FPS))
-                    w_s = float(np.sum(o_in_contact[w_lo:w_hi])) / FPS
+                    w_s = float(np.sum(o_causal[w_lo:w_hi])) / FPS
                     o_contact_ok = bool(w_s >= min(min_contact_s, 0.08) and float(np.sum(o_causal)) / FPS >= min_contact_s)
                 o_hits = np.where(o_in_contact)[0]
                 o_onset = int(o_hits[0]) if len(o_hits) > 0 else (n - 1)

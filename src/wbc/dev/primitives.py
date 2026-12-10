@@ -867,12 +867,15 @@ class SemiPrivilegedEnv:
             ],
             ref_speed_m_s=0.18,
         )
-        has_fingers = bool(getattr(self.oracle.hand, "presets", ()))
+        hand_spec = self.oracle.hand
+        has_grip = bool(getattr(hand_spec, "grip", None))
+        presets = getattr(hand_spec, "presets", {}) or {}
+        grip_name = "power" if "power" in presets else "closed"
         l_cmd: dict[str, Any] = {"waypoints": l_acq}
         r_cmd: dict[str, Any] = {"waypoints": r_acq}
-        if has_fingers:
-            l_cmd["grip"] = "power"
-            r_cmd["grip"] = "power"
+        if has_grip:
+            l_cmd["grip"] = grip_name
+            r_cmd["grip"] = grip_name
         acq_req: dict[str, Any] = {"hands": {"left": l_cmd, "right": r_cmd}}
         if c[2] < 0.65:
             acq_req["height"] = round(float(np.clip(c[2] - 0.02, 0.50, 0.72)), 3)

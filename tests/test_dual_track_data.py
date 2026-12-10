@@ -74,6 +74,7 @@ def _make_sample_rua_episode(
         "hand": "revo2",
         "camera": "zed_mini",
         "actor_type": actor_type,
+        "interface": "mcp" if actor_type == "llm_mcp" else "cap",
         "execution_mode": "llm" if actor_type == "llm_mcp" else actor_type,
         "perception_mode": perception_mode,
         "instruction": "Pick up the red ceramic mug.",

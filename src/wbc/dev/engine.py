@@ -203,13 +203,16 @@ def run_teacher_episode(
         if prev_sigterm is not None:
             with suppress(ValueError, OSError):
                 signal.signal(signal.SIGTERM, prev_sigterm)
+        closed_ok = False
         if session:
             try:
                 client.call(session, "close")
+                closed_ok = True
             except Exception as exc:
                 record["close_error"] = repr(exc)
-        with suppress(OSError):
-            session_file.unlink()
+        if closed_ok or not session:
+            with suppress(OSError):
+                session_file.unlink()
         if broker is not None:
             record["robot_calls"] = broker.calls
             record["self_report"] = broker.finished

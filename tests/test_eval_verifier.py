@@ -117,6 +117,8 @@ def _write_synthetic_sim(
         "hand": hand_name,
         "camera": camera,
         "perception_mode": perception_mode,
+        "interface": "mcp",
+        "actor_type": "llm_mcp",
         "execution_mode": "llm",
         "tool_surface": "public_mcp",
         "turn_actor": "llm",
