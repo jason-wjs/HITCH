@@ -13,11 +13,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from wbc.core.layout import FPS
-from wbc.eval.spec import from_scene_spec, load_task_spec
+from wbc.eval.spec import load_task_spec
 from wbc.eval.verifier import verify
 from wbc.paths import INITIAL_REFERENCE, PROJECT
 from wbc.robot.hands import HANDS
-from wbc.robot.model import hold_fingers, set_robot_pose
 from wbc_link_server import scenes
 from wbc_link_server.bridges.sim_bridge import initialize_scene
 
@@ -195,6 +194,125 @@ class EvalVerifierTests(unittest.TestCase):
                 self.assertTrue(v["v_vis"]["passed"], hand_name)
                 self.assertIsNotNone(v["v5_robustness"]["robust_pass_rate"], hand_name)
                 self.assertEqual(len(v["v5_robustness"]["samples"]), 4)
+
+    def test_counterexample_6_brief_glance_then_blind_grasp_rejected(self):
+        """A1: Target visible only in frame 0 then turned 180 deg away before grasp must FAIL staged V_vis."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_dir, ep_dir = _write_synthetic_sim(Path(tmp) / "sim", lift_m=0.08, bring_hand_to_target=True)
+            npz_path = sim_dir / "physics_0000.npz"
+            with np.load(npz_path, allow_pickle=False) as d:
+                qpos = d["qpos"].copy()
+                qvel = d["qvel"].copy()
+                times = d["time"].copy()
+                target = d["target"].copy()
+            # Keep frame 0 facing target, turn away 180 deg from frame 2 onward (brief glance -> blind grasp!)
+            rot180 = (
+                Rotation.from_euler("z", 180.0, degrees=True)
+                * Rotation.from_quat(qpos[0, 3:7], scalar_first=True)
+            ).as_quat(scalar_first=True)
+            qpos[2:, 3:7] = rot180
+            np.savez_compressed(npz_path, qpos=qpos, qvel=qvel, time=times, target=target)
+            v = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v["v_vis"]["passed"], v["v_vis"])
+            self.assertFalse(v["v_vis"]["last_k_visible"])
+            self.assertIn("v_vis:target_not_visible_in_ego_camera", v["failure_reasons"])
+
+    def test_counterexample_7_blind_place_destination_rejected(self):
+        """A1: Target visible pre-grasp, but destination container occluded/behind camera pre-place must FAIL."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_dir, ep_dir = _write_synthetic_sim(Path(tmp) / "sim", lift_m=0.08, bring_hand_to_target=True)
+            # Mark green_bottle as destination_hint and place an opaque wall right in front of it during release
+            spec = load_task_spec(S4_SPEC)
+            dest_spec = type(spec)(
+                **{
+                    **spec.to_json(),
+                    "objects": {**spec.objects, "destination_hint": "green_bottle"},
+                }
+            )
+            # Turn robot 180 deg AFTER frame 25 so pre_grasp sees mug, but pre_place is blind to destination!
+            npz_path = sim_dir / "physics_0000.npz"
+            with np.load(npz_path, allow_pickle=False) as d:
+                qpos = d["qpos"].copy()
+                qvel = d["qvel"].copy()
+                times = d["time"].copy()
+                target = d["target"].copy()
+            rot180 = (
+                Rotation.from_euler("z", 180.0, degrees=True)
+                * Rotation.from_quat(qpos[0, 3:7], scalar_first=True)
+            ).as_quat(scalar_first=True)
+            qpos[30:, 3:7] = rot180
+            np.savez_compressed(npz_path, qpos=qpos, qvel=qvel, time=times, target=target)
+            v = verify(sim_dir, episode_dir=ep_dir, task_spec=dest_spec, hand_name="revo2", camera_profile="zed_mini")
+            self.assertTrue(v["v_vis"]["stages"]["pre_grasp"]["passed"])
+            self.assertFalse(v["v_vis"]["stages"]["pre_place"]["passed"])
+            self.assertFalse(v["v_vis"]["passed"])
+            self.assertIn("v_vis:destination_not_visible_before_place", v["failure_reasons"])
+
+    def test_counterexample_8_unresolved_target_and_missing_provenance_fail_closed(self):
+        """A1 & A3: Unresolved target geom fails V_vis; missing perception_mode & privileged_teacher fail Track 2."""
+        from wbc.data.fast_rua import export_fast_rua_dataset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_dir, ep_dir = _write_synthetic_sim(Path(tmp) / "sim", lift_m=0.08, bring_hand_to_target=True)
+            # 1) Missing perception_mode must fail-closed on passed_rua_sft
+            ep = json.loads((ep_dir / "episode.json").read_text())
+            ep.pop("perception_mode", None)
+            (ep_dir / "episode.json").write_text(json.dumps(ep))
+            v_missing = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertIsNone(v_missing["perception_mode"])
+            self.assertFalse(v_missing["passed_rua_sft"])
+
+            # 2) Privileged teacher passes Track 1 (VLA) but is 0% admitted into Track 2 (Fast-RUA)
+            ep["perception_mode"] = "privileged_teacher"
+            ep["execution_mode"] = "robot_dev_teacher"
+            ep["tool_surface"] = "privileged_teacher"
+            (ep_dir / "episode.json").write_text(json.dumps(ep))
+            (ep_dir / "robot.jsonl").write_text(
+                json.dumps({"event": "request", "sequence": 1, "payload": {"op": "observe", "args": {}}, "tool_surface": "privileged_teacher"}) + "\n"
+            )
+            v_priv = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertTrue(v_priv["v_vis"]["passed"])
+            self.assertTrue(v_priv["v_pace"]["passed"])
+            self.assertFalse(v_priv["passed_rua_sft"])
+            self.assertFalse(v_priv["eligible_dpo_negative"])
+            summary = export_fast_rua_dataset([{"episode_dir": ep_dir, "verdict": v_priv}], Path(tmp) / "rua_out")
+            self.assertEqual(summary["train_episodes"], 0)
+            self.assertEqual(summary["val_episodes"], 0)
+            self.assertEqual(summary["skipped_privileged"], 1)
+
+            # 3) Unresolved target geom must fail-closed on V_vis
+            spec = load_task_spec(S4_SPEC)
+            bad_spec = type(spec)(**{**spec.to_json(), "objects": {"target": "nonexistent_ghost_xyz", "distractors": []}})
+            v_ghost = verify(sim_dir, episode_dir=ep_dir, task_spec=bad_spec, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_ghost["v_vis"]["passed"])
+            self.assertTrue(v_ghost["v_vis"]["unresolved_target"])
+            self.assertIn("v_vis:target_geom_unresolved", v_ghost["failure_reasons"])
+
+    def test_pacing_gate_rejects_excessive_mid_motion_stall_for_teacher(self):
+        """A2: Scripted teacher with a long mid-motion stall must fail V_pace."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_dir, ep_dir = _write_synthetic_sim(Path(tmp) / "sim", lift_m=0.08, bring_hand_to_target=True)
+            ep = json.loads((ep_dir / "episode.json").read_text())
+            ep["execution_mode"] = "robot_dev_teacher"
+            (ep_dir / "episode.json").write_text(json.dumps(ep))
+            # Inject 3.5 s of complete freeze right in the middle of motion
+            npz_path = sim_dir / "physics_0000.npz"
+            with np.load(npz_path, allow_pickle=False) as d:
+                qpos = d["qpos"].copy()
+                qvel = d["qvel"].copy()
+                target = d["target"].copy()
+            freeze_n = int(3.5 * FPS)
+            qpos2 = np.concatenate([qpos[:18], np.repeat(qpos[18:19], freeze_n, axis=0), qpos[18:]], axis=0)
+            qpos2[:18, 0] += np.linspace(0.0, 0.25, 18)
+            qpos2[18 + freeze_n :, 0] += np.linspace(0.25, 0.50, len(qpos) - 18)
+            qvel2 = np.zeros((len(qpos2), qvel.shape[1]))
+            times2 = np.arange(len(qpos2), dtype=float) / FPS
+            target2 = np.zeros((len(qpos2), target.shape[1]))
+            np.savez_compressed(npz_path, qpos=qpos2, qvel=qvel2, time=times2, target=target2)
+            (sim_dir / "shutdown.json").write_text(json.dumps({"frames": len(qpos2), "dropped_log_frames": 0}))
+            v = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v["v_pace"]["passed"], v["v_pace"])
+            self.assertIn("v_pace:pacing_or_smoothness_failed", v["failure_reasons"])
 
 
 if __name__ == "__main__":

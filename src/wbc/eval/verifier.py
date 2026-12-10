@@ -137,7 +137,68 @@ def _camera_params(model: mujoco.MjModel, camera_profile: str | None) -> tuple[n
     return pose, head.FOCAL, head.FOCAL, head.WIDTH, head.HEIGHT, 0.15
 
 
-def _evaluate_visibility(
+def _subtree_bodies(model: mujoco.MjModel, root_bid: int) -> set[int]:
+    bodies = {int(root_bid)}
+    changed = True
+    while changed:
+        changed = False
+        for b in range(model.nbody):
+            if b not in bodies and int(model.body_parentid[b]) in bodies:
+                bodies.add(b)
+                changed = True
+    return bodies
+
+
+def _resolve_geom_from_targets(model: mujoco.MjModel, targets: dict, role: str) -> int | None:
+    if not targets:
+        return None
+    objs = targets.get("objects") or {}
+    if role and role in objs:
+        entry = objs[role]
+        for gname in entry.get("geoms") or []:
+            gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            if gid >= 0:
+                return int(gid)
+        bname = entry.get("body", "")
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, bname)
+        if bid >= 0:
+            sub = _subtree_bodies(model, bid)
+            for g in range(model.ngeom):
+                if int(model.geom_bodyid[g]) in sub and (model.geom_contype[g] or model.geom_conaffinity[g]):
+                    return int(g)
+            for g in range(model.ngeom):
+                if int(model.geom_bodyid[g]) in sub:
+                    return int(g)
+    art = targets.get("articulated")
+    if isinstance(art, dict) and (not role or role in (art.get("category") or "").lower() or role in (art.get("lang") or "").lower() or role in ("drawer", "cabinet", "door")):
+        for gname in art.get("geoms") or []:
+            gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            if gid >= 0:
+                return int(gid)
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, art.get("body", ""))
+        if bid >= 0:
+            sub = _subtree_bodies(model, bid)
+            for g in range(model.ngeom):
+                if int(model.geom_bodyid[g]) in sub:
+                    return int(g)
+    return None
+
+
+def _geom_half_extents(model: mujoco.MjModel, gid: int) -> np.ndarray:
+    gtype = int(model.geom_type[gid])
+    raw = np.asarray(model.geom_size[gid], float)
+    if gtype == int(mujoco.mjtGeom.mjGEOM_SPHERE):
+        return np.array([raw[0], raw[0], raw[0]])
+    if gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+        return np.array([raw[0], raw[0], raw[1]])
+    if gtype == int(mujoco.mjtGeom.mjGEOM_MESH) or np.linalg.norm(raw) < 1e-4:
+        r = float(model.geom_rbound[gid]) if gid < len(model.geom_rbound) else 0.04
+        r = float(np.clip(r * 0.65, 0.025, 0.22)) if r > 1e-4 else 0.04
+        return np.array([r, r, r])
+    return raw
+
+
+def _evaluate_visibility_stage(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     qpos_log: np.ndarray,
@@ -145,21 +206,26 @@ def _evaluate_visibility(
     sample_indices: list[int],
     camera_profile: str | None,
     policy: dict,
+    *,
+    min_ratio_key: str = "min_approach_visible_ratio",
+    default_min_ratio: float = 0.80,
+    last_k_key: str = "last_k_frames",
+    default_last_k: int = 5,
 ) -> dict:
-    """V_vis: verify the target object was clearly inside the ego camera's active FOV and depth range."""
+    """Staged continuous V_vis: require sustained unoccluded visibility and last-k continuity."""
     torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
     if torso_id < 0:
         torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "robot0_torso_link")
     torso_to_opt, fx, fy, width, height, min_depth = _camera_params(model, camera_profile)
     cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
     margin = float(policy.get("central_margin", 0.02))
-    half = np.asarray(model.geom_size[target_gid], float)
-    if model.geom_type[target_gid] == mujoco.mjtGeom.mjGEOM_SPHERE:
-        half = np.array([half[0], half[0], half[0]])
-    elif model.geom_type[target_gid] == mujoco.mjtGeom.mjGEOM_CYLINDER:
-        half = np.array([half[0], half[0], half[1]])
-    elif np.linalg.norm(half) < 1e-4:
-        half = np.array([0.04, 0.04, 0.04])
+    min_px = float(policy.get("min_visible_px", 40))
+    min_dr = float(policy.get("min_valid_depth_ratio", 0.25))
+    min_ratio = float(policy.get(min_ratio_key, default_min_ratio))
+    last_k = max(1, int(policy.get(last_k_key, default_last_k)))
+
+    half = _geom_half_extents(model, target_gid)
+    target_bid = int(model.geom_bodyid[target_gid])
     corners_local = np.array(
         [[sx * half[0], sy * half[1], sz * half[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
         + [
@@ -178,8 +244,8 @@ def _evaluate_visibility(
     best_unoccluded_ratio = 0.0
     best_frame = -1
     in_fov_frames = 0
+    frame_flags: list[bool] = []
     geom_hit = np.zeros(1, dtype=np.int32)
-    # Exclude robot's own torso/head body from blocking rays launched inside the head shell
     body_exclude = int(torso_id)
 
     for idx in sample_indices:
@@ -199,6 +265,7 @@ def _evaluate_visibility(
         zs = pts_cam[:, 2]
         valid = (zs >= min_depth) & (zs <= 4.5)
         if not np.any(valid):
+            frame_flags.append(False)
             continue
         us = fx * (pts_cam[:, 0] / np.where(valid, zs, 1.0)) + cx
         vs = fy * (pts_cam[:, 1] / np.where(valid, zs, 1.0)) + cy
@@ -206,9 +273,9 @@ def _evaluate_visibility(
         in_y = valid & (vs >= margin * height) & (vs <= (1.0 - margin) * height)
         in_frame = in_x & in_y
         if not np.any(in_frame):
+            frame_flags.append(False)
             continue
 
-        # 3D raycast occlusion test from actual camera origin to each in-frame target point
         unoccluded = np.zeros(len(pts_world), dtype=bool)
         for pi in np.where(in_frame)[0]:
             vec = pts_world[pi] - cam_origin
@@ -217,46 +284,194 @@ def _evaluate_visibility(
                 continue
             direction = vec / dist
             hit_dist = mujoco.mj_ray(model, data, cam_origin, direction, None, 1, body_exclude, geom_hit)
-            if int(geom_hit[0]) == target_gid or (hit_dist < 0) or (hit_dist >= dist - 0.025):
+            hit_g = int(geom_hit[0])
+            hit_same_body = hit_g >= 0 and int(model.geom_bodyid[hit_g]) == target_bid
+            if hit_g == target_gid or hit_same_body or (hit_dist < 0) or (hit_dist >= dist - 0.025):
                 unoccluded[pi] = True
 
         n_in = int(np.sum(in_frame))
         n_unocc = int(np.sum(unoccluded))
         unocc_ratio = n_unocc / max(1, n_in)
         if n_unocc == 0:
+            frame_flags.append(False)
             continue
 
-        in_fov_frames += 1
         u_vis = np.clip(us[unoccluded], 0, width)
         v_vis = np.clip(vs[unoccluded], 0, height)
-        # Estimate visible pixel footprint scaled by unoccluded ray ratio
         u_span = max(1.0, float(u_vis.max() - u_vis.min()))
         v_span = max(1.0, float(v_vis.max() - v_vis.min()))
-        # If only a single point survived, estimate from apparent radius of target at depth
         if n_unocc == 1:
             r_px = fx * float(np.mean(half)) / float(zs[unoccluded][0])
             est_px = float(np.pi * r_px * r_px * unocc_ratio)
         else:
             est_px = u_span * v_span * unocc_ratio
         depth_ratio = float(np.mean(valid))
+        frame_ok = bool(est_px >= min_px and depth_ratio >= min_dr and unocc_ratio > 0.0)
+        frame_flags.append(frame_ok)
+        if frame_ok:
+            in_fov_frames += 1
         if est_px > best_px:
             best_px = est_px
             best_depth_ratio = depth_ratio
             best_unoccluded_ratio = unocc_ratio
             best_frame = int(idx)
 
-    min_px = float(policy.get("min_visible_px", 40))
-    min_dr = float(policy.get("min_valid_depth_ratio", 0.25))
-    passed = best_px >= min_px and best_depth_ratio >= min_dr and best_unoccluded_ratio > 0.0 and in_fov_frames > 0
+    total = max(1, len(frame_flags))
+    vis_ratio = sum(1 for f in frame_flags if f) / total
+    k_eff = min(last_k, len(frame_flags))
+    last_k_visible = bool(k_eff > 0 and all(frame_flags[-k_eff:]))
+    passed = bool(
+        best_px >= min_px
+        and best_depth_ratio >= min_dr
+        and best_unoccluded_ratio > 0.0
+        and vis_ratio >= min_ratio
+        and last_k_visible
+        and in_fov_frames > 0
+    )
     return {
-        "passed": bool(passed),
+        "passed": passed,
         "camera_profile": camera_profile or "d455",
         "max_visible_px": round(float(best_px), 1),
         "valid_depth_ratio": round(float(best_depth_ratio), 3),
         "unoccluded_ratio": round(float(best_unoccluded_ratio), 3),
+        "visible_frame_ratio": round(float(vis_ratio), 3),
+        "last_k_visible": last_k_visible,
+        "last_k_checked": int(k_eff),
+        "samples_checked": int(len(frame_flags)),
         "in_fov_frames": int(in_fov_frames),
         "best_frame": best_frame,
-        "thresholds": {"min_visible_px": min_px, "min_valid_depth_ratio": min_dr},
+        "thresholds": {
+            "min_visible_px": min_px,
+            "min_valid_depth_ratio": min_dr,
+            "min_visible_ratio": min_ratio,
+            "last_k_frames": last_k,
+        },
+    }
+
+
+def _evaluate_pacing(
+    robot_qpos: np.ndarray,
+    robot_qvel: np.ndarray | None,
+    time: np.ndarray,
+    policy: dict,
+    *,
+    execution_mode: str = "unknown",
+) -> dict:
+    """V_pace: detect unnatural pauses/stalls and velocity spikes inside the active manipulation span."""
+    n = len(time)
+    if n < 3:
+        return {
+            "passed": True,
+            "active_dead_time_ratio": 0.0,
+            "max_active_stall_s": 0.0,
+            "p95_to_median_speed": 1.0,
+            "execution_mode": execution_mode,
+        }
+    use_qvel = robot_qvel is not None and float(np.max(np.abs(robot_qvel))) > 1e-6
+    dt = np.maximum(np.diff(time), 1e-4)
+    if use_qvel and robot_qvel is not None:
+        j_speed = np.max(np.abs(robot_qvel[:, 6:]), axis=1)
+        r_speed = np.linalg.norm(robot_qvel[:, :3], axis=1)
+    else:
+        j_speed = np.r_[0.0, np.max(np.abs(np.diff(robot_qpos[:, 7:], axis=0)) / dt[:, None], axis=1)]
+        r_speed = np.r_[0.0, np.linalg.norm(np.diff(robot_qpos[:, :3], axis=0) / dt[:, None], axis=1)]
+
+    combined = np.maximum(j_speed, r_speed * 2.0)
+    moving = (j_speed > 0.03) | (r_speed > 0.012)
+    moving_idx = np.where(moving)[0]
+    if len(moving_idx) < 3:
+        return {
+            "passed": True,
+            "active_dead_time_ratio": 0.0,
+            "max_active_stall_s": 0.0,
+            "p95_to_median_speed": 1.0,
+            "execution_mode": execution_mode,
+        }
+    lo, hi = int(moving_idx[0]), int(moving_idx[-1])
+    span_moving = moving[lo : hi + 1]
+    span_time = time[lo : hi + 1]
+    span_dur = max(float(span_time[-1] - span_time[0]), 1e-3)
+
+    # Measure continuous idle stalls > 0.5 s strictly inside [lo, hi] (excluding terminal hold)
+    max_stall_s = 0.0
+    dead_s = 0.0
+    in_idle = False
+    idle_start = 0
+    for i, mflag in enumerate(span_moving):
+        if not mflag:
+            if not in_idle:
+                in_idle = True
+                idle_start = i
+        elif in_idle:
+            dur = float(span_time[i] - span_time[idle_start])
+            if dur > 0.5:
+                dead_s += dur
+                max_stall_s = max(max_stall_s, dur)
+            in_idle = False
+
+    dead_ratio = dead_s / span_dur
+    active_speeds = combined[moving_idx]
+    med_speed = max(float(np.median(active_speeds)), 0.05)
+    p95_speed = float(np.percentile(active_speeds, 95))
+    ratio = p95_speed / med_speed
+
+    is_scripted = execution_mode in ("robot_dev_teacher", "cap", "visual_cap", "hybrid")
+    max_dead = float(policy.get("max_active_dead_time_ratio", 0.15)) if is_scripted else 1.0
+    max_stall = float(policy.get("max_active_stall_s", 2.5)) if is_scripted else 60.0
+    max_ratio = float(policy.get("max_p95_to_median_speed", 8.0))
+    passed = bool(dead_ratio <= max_dead and max_stall_s <= max_stall and ratio <= max_ratio)
+    return {
+        "passed": passed,
+        "execution_mode": execution_mode,
+        "active_dead_time_ratio": round(float(dead_ratio), 3),
+        "max_active_stall_s": round(float(max_stall_s), 3),
+        "p95_to_median_speed": round(float(ratio), 3),
+        "thresholds": {
+            "max_active_dead_time_ratio": max_dead,
+            "max_active_stall_s": max_stall,
+            "max_p95_to_median_speed": max_ratio,
+        },
+    }
+
+
+def _inspect_provenance(episode_dir: Path | None, ep_meta: dict) -> dict:
+    """Inspect 4-field provenance (fail-closed for Track 2 RUA SFT isolation)."""
+    perception_mode = ep_meta.get("perception_mode")
+    execution_mode = str(ep_meta.get("execution_mode") or ep_meta.get("actor_type") or "unknown")
+    surfaces: set[str] = set()
+    actors: set[str] = set()
+    if ep_meta.get("tool_surface"):
+        surfaces.add(str(ep_meta["tool_surface"]))
+    if ep_meta.get("turn_actor"):
+        actors.add(str(ep_meta["turn_actor"]))
+    if episode_dir is not None:
+        rlog = Path(episode_dir) / "robot.jsonl"
+        if rlog.is_file():
+            for line in rlog.read_text().splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("tool_surface"):
+                    surfaces.add(str(row["tool_surface"]))
+                if row.get("turn_actor"):
+                    actors.add(str(row["turn_actor"]))
+    forbidden = {"privileged_teacher", "cap_internal"}
+    has_privileged = bool(
+        (surfaces & forbidden)
+        or execution_mode in ("robot_dev_teacher", "semi_privileged_teacher")
+        or perception_mode == "privileged_teacher"
+    )
+    all_turns_public_mcp = bool((not has_privileged) and perception_mode == "visual_only")
+    return {
+        "execution_mode": execution_mode,
+        "perception_mode": perception_mode,
+        "tool_surfaces": sorted(surfaces) if surfaces else (["public_mcp"] if all_turns_public_mcp else []),
+        "turn_actors": sorted(actors),
+        "has_privileged": has_privileged,
+        "all_turns_public_mcp": all_turns_public_mcp,
     }
 
 
@@ -393,8 +608,23 @@ def verify(
     v3_raw = safety(robot_qpos, robot_qvel, time, model=None, complete_coverage=complete_coverage)
     v3 = {"passed": bool(v3_raw["safety_passed"]), **v3_raw}
 
+    targets_path = sim_dir / "scene_targets.json"
+    scene_targets = json.loads(targets_path.read_text()) if targets_path.is_file() else {}
+
     target_name = spec.objects.get("target", "")
-    target_gid = _resolve_target_geom(model, target_name)
+    target_gid = _resolve_geom_from_targets(model, scene_targets, target_name)
+    if target_gid is None:
+        target_gid = _resolve_target_geom(model, target_name)
+
+    dest_hint = str(spec.objects.get("destination_hint") or spec.objects.get("destination_geom") or "")
+    dest_gid = _resolve_geom_from_targets(model, scene_targets, dest_hint) if dest_hint else None
+    if dest_gid is None and dest_hint:
+        dest_gid = _resolve_target_geom(model, dest_hint)
+    if dest_gid is None and isinstance(spec.objects.get("destination"), dict):
+        dname_spec = spec.objects["destination"].get("name") or spec.objects["destination"].get("geom")
+        if dname_spec:
+            dest_gid = _resolve_target_geom(model, str(dname_spec))
+
     distractor_gids = {
         dname: gid for dname in spec.objects.get("distractors", []) if (gid := _resolve_target_geom(model, dname)) is not None
     }
@@ -427,6 +657,19 @@ def verify(
             half_xyz = np.array([float(half_xyz[0]), float(half_xyz[0]), float(half_xyz[1])])
 
     contact_stride = max(1, n // 400)  # dense enough (<=0.1s) while keeping verification <0.3s
+    target_contact_gids: list[int] = []
+    if target_gid is not None:
+        t_bid = int(model.geom_bodyid[target_gid])
+        rel_bodies = {t_bid}
+        for cb in range(model.nbody):
+            if int(model.body_parentid[cb]) == t_bid:
+                rel_bodies.add(cb)
+        target_contact_gids = [target_gid]
+        for g in range(model.ngeom):
+            if g != target_gid and int(model.geom_bodyid[g]) in rel_bodies and (model.geom_contype[g] or model.geom_conaffinity[g]):
+                target_contact_gids.append(g)
+        target_contact_gids = target_contact_gids[:8]
+
     for i in range(n):
         data.qpos[:] = qpos_log[i]
         mujoco.mj_kinematics(model, data)
@@ -436,7 +679,9 @@ def verify(
             lowest_z[i] = target_pos[i, 2] - float(rot_z @ half_xyz)
             if (i % contact_stride == 0 or i == n - 1) and all_allowed:
                 effector_dist[i] = min(
-                    mujoco.mj_geomDistance(model, data, target_gid, gid, 0.25, None) for gid in all_allowed
+                    mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
+                    for tg in target_contact_gids
+                    for gid in all_allowed
                 )
         for dname, dgid in distractor_gids.items():
             pos = data.geom_xpos[dgid].copy()
@@ -583,16 +828,94 @@ def verify(
             "allowed_modes": allowed_modes,
         }
 
-    # V_vis: Visual Observability & Camera Alignment Gate
+    # V_vis: Staged Continuous Visual Observability & Camera Alignment Gate (fail-closed)
+    is_articulated_task = bool(goal.get("is_articulated", False)) or pred == "articulated_open"
     if target_gid is not None:
-        # Check visibility up to first contact/lift (or entire run if no lift)
-        lifted_idx = np.where((target_pos[:, 2] - target_pos[0, 2]) >= 0.015)[0]
-        horizon = int(lifted_idx[0]) + 1 if len(lifted_idx) else n
-        step = max(1, horizon // 25)
-        samples = sorted(set(list(range(0, horizon, step)) + [horizon - 1]))
-        v_vis = _evaluate_visibility(model, data, qpos_log, target_gid, samples, cam_id, spec.visibility_policy)
+        disp_3d = np.linalg.norm(target_pos - target_pos[0], axis=1)
+        if is_articulated_task:
+            onset_hits = np.where(disp_3d >= 0.015)[0]
+        else:
+            onset_hits = np.where((target_pos[:, 2] - target_pos[0, 2]) >= 0.015)[0]
+        contact_hits = np.where(effector_dist <= contact_dist)[0]
+        onset_candidates = []
+        if len(onset_hits):
+            onset_candidates.append(int(onset_hits[0]))
+        if len(contact_hits) and int(contact_hits[0]) > 0:
+            onset_candidates.append(int(contact_hits[0]))
+        onset = min(onset_candidates) if onset_candidates else (n - 1)
+
+        # Pre-grasp / approach window: last 2.5 s strictly leading into manipulation onset (at ~20 Hz + exact last-k pre-contact frames)
+        pre_end = max(0, onset - 1) if onset > 0 else 0
+        win_start = max(0, pre_end - int(2.5 * FPS))
+        stride_20hz = max(1, int(round(FPS / 20)))
+        last_k = max(1, int(spec.visibility_policy.get("last_k_frames", 5)))
+        tail_frames = list(range(max(win_start, pre_end - last_k + 1), pre_end + 1))
+        pre_samples = sorted(set(list(range(win_start, pre_end + 1, stride_20hz)) + tail_frames))
+        pre_grasp_vis = _evaluate_visibility_stage(
+            model,
+            data,
+            qpos_log,
+            target_gid,
+            pre_samples,
+            cam_id,
+            spec.visibility_policy,
+            min_ratio_key="min_approach_visible_ratio",
+            default_min_ratio=0.80,
+            last_k_key="last_k_frames",
+            default_last_k=5,
+        )
+
+        stages_vis: dict[str, dict] = {"pre_grasp": pre_grasp_vis}
+        v_vis_passed = bool(pre_grasp_vis["passed"])
+
+        # Pre-place / destination visibility check whenever a destination geom is present
+        if dest_gid is not None and n > onset + 2:
+            release_idx = int(contact_hits[-1]) if len(contact_hits) and int(contact_hits[-1]) > onset else (n - 1)
+            dest_lo = max(onset, release_idx - int(2.5 * FPS))
+            dest_last_k = max(1, int(spec.visibility_policy.get("destination_last_k_frames", 3)))
+            dest_tail = list(range(max(dest_lo, release_idx - dest_last_k + 1), release_idx + 1))
+            dest_samples = sorted(set(list(range(dest_lo, release_idx + 1, stride_20hz)) + dest_tail))
+            pre_place_vis = _evaluate_visibility_stage(
+                model,
+                data,
+                qpos_log,
+                dest_gid,
+                dest_samples,
+                cam_id,
+                spec.visibility_policy,
+                min_ratio_key="destination_min_visible_ratio",
+                default_min_ratio=0.60,
+                last_k_key="destination_last_k_frames",
+                default_last_k=3,
+            )
+            stages_vis["pre_place"] = pre_place_vis
+            v_vis_passed = bool(v_vis_passed and pre_place_vis["passed"])
+
+        v_vis = {
+            **pre_grasp_vis,
+            "passed": v_vis_passed,
+            "stages": stages_vis,
+        }
     else:
-        v_vis = {"passed": True, "note": "target geom unresolved; visibility check skipped"}
+        v_vis = {
+            "passed": False,
+            "unresolved_target": True,
+            "note": "target geom unresolved in scene.xml (fail-closed)",
+            "stages": {},
+        }
+
+    # Provenance (4-field contract, fail-closed for Track 2 RUA SFT)
+    provenance = _inspect_provenance(episode_dir, ep_meta)
+    perception_mode = provenance["perception_mode"]
+
+    # V_pace: Motion smoothness & stall pacing gate
+    v_pace = _evaluate_pacing(
+        robot_qpos,
+        robot_qvel,
+        time,
+        spec.pacing_policy,
+        execution_mode=provenance["execution_mode"],
+    )
 
     # V4: Language & Subgoal Alignment
     self_report = ep_meta.get("self_report")
@@ -612,7 +935,6 @@ def verify(
     else:
         v5 = {"passed": True, "skipped": True, "robust_pass_rate": None}
 
-    perception_mode = ep_meta.get("perception_mode", "visual_only")
     failures = []
     if not v0["passed"]:
         failures.append("v0:integrity_failed")
@@ -635,21 +957,48 @@ def verify(
         if not distractor_ok:
             failures.append("v4:distractor_penalty")
     if not v_vis["passed"]:
-        failures.append("v_vis:target_not_visible_in_ego_camera")
+        if v_vis.get("unresolved_target"):
+            failures.append("v_vis:target_geom_unresolved")
+        elif "pre_place" in (v_vis.get("stages") or {}) and not v_vis["stages"]["pre_place"]["passed"]:
+            failures.append("v_vis:destination_not_visible_before_place")
+        else:
+            failures.append("v_vis:target_not_visible_in_ego_camera")
+    if not v_pace["passed"]:
+        failures.append("v_pace:pacing_or_smoothness_failed")
     if not v5["passed"]:
         failures.append("v5:robustness_failed")
 
-    passed_vla = bool(v0["passed"] and v1["passed"] and v2["passed"] and v3["passed"] and v_vis["passed"] and v5["passed"])
-    passed_rua_sft = bool(passed_vla and v4["passed"] and perception_mode == "visual_only")
-    eligible_dpo_negative = bool(v0["passed"] and v_vis["passed"] and (not passed_rua_sft))
+    passed_vla = bool(
+        v0["passed"]
+        and v1["passed"]
+        and v2["passed"]
+        and v3["passed"]
+        and v_vis["passed"]
+        and v_pace["passed"]
+        and v5["passed"]
+    )
+    passed_rua_sft = bool(
+        passed_vla
+        and v4["passed"]
+        and perception_mode == "visual_only"
+        and provenance["all_turns_public_mcp"]
+    )
+    eligible_dpo_negative = bool(
+        v0["passed"]
+        and v_vis["passed"]
+        and perception_mode == "visual_only"
+        and provenance["all_turns_public_mcp"]
+        and (not passed_rua_sft)
+    )
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "task_id": spec.task_id,
         "lmc": spec.lmc,
         "hand": hand.name,
         "camera_profile": cam_id or "d455",
         "perception_mode": perception_mode,
+        "provenance": provenance,
         "v0_integrity": v0,
         "v1_goal": v1,
         "v2_process": v2,
@@ -657,6 +1006,7 @@ def verify(
         "v4_language": v4,
         "v5_robustness": v5,
         "v_vis": v_vis,
+        "v_pace": v_pace,
         "passed_vla": passed_vla,
         "passed_rua_sft": passed_rua_sft,
         "eligible_dpo_negative": eligible_dpo_negative,

@@ -188,13 +188,21 @@ class NativeTask:
     """One native benchmark episode with private scoring and external HITCH PD."""
 
     def __init__(
-        self, task_id: str, directory: Path, seed: int = 0, episode: int = 0, *, ignore_step_budget: bool = False
+        self,
+        task_id: str,
+        directory: Path,
+        seed: int = 0,
+        episode: int = 0,
+        *,
+        spawn_yaw_deg: float = 0.0,
+        ignore_step_budget: bool = False,
     ):
         import robocasa  # noqa: F401
         from locomanilab.runtime.sim_client import apply_task_overrides
 
         self.directory = Path(directory)
         self.task_id, self.seed, self.episode = task_id, seed, episode
+        self.spawn_yaw_deg = float(spawn_yaw_deg)
         self.ignore_step_budget = bool(ignore_step_budget)
         table = yaml.safe_load((SOURCES / "LocoManiLab/src/locomanilab/benchmark/tasks.yaml").read_text())
         self.spec = {**table["defaults"], **table["tasks"][task_id]}
@@ -219,6 +227,15 @@ class NativeTask:
         root = self.model.joint(PREFIX + "floating_base_joint").id
         self.root_qadr = int(self.model.jnt_qposadr[root])
         self.root_vadr = int(self.model.jnt_dofadr[root])
+        if self.spawn_yaw_deg != 0.0:
+            from scipy.spatial.transform import Rotation
+
+            q_orig = self.data.qpos[self.root_qadr + 3 : self.root_qadr + 7].copy()
+            rot = Rotation.from_euler("z", self.spawn_yaw_deg, degrees=True) * Rotation.from_quat(
+                q_orig, scalar_first=True
+            )
+            self.data.qpos[self.root_qadr + 3 : self.root_qadr + 7] = rot.as_quat(scalar_first=True)
+            mujoco.mj_forward(self.model, self.data)
         self.initial = np.r_[self.data.qpos[self.root_qadr:self.root_qadr + 7], self.data.qpos[self.qadr]]
         self.started_at = float(self.data.time)
         self.steps = 0
@@ -248,7 +265,76 @@ class NativeTask:
             "kind": "locomanilab", "benchmark_task": self.task_id,
             "task": {"instruction": self.spec["prompt"]}, "seed": self.seed,
         })
+        write_json_atomic(self.directory / "scene_targets.json", self._extract_targets())
         self._write_score()
+
+    def _extract_targets(self) -> dict:
+        """Private semantic target sidecar for offline verification and P1 semi-privileged teachers only.
+
+        Never exposed to visual agents or public observation files.
+        """
+        env = self.env
+        m = self.model
+        objects_map: dict[str, dict] = {}
+        env_objects = getattr(env, "objects", None)
+        if isinstance(env_objects, dict):
+            for role, obj in env_objects.items():
+                root_body = getattr(obj, "root_body", None) or f"{role}_main"
+                bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, root_body)
+                if bid >= 0:
+                    gids = [
+                        g for g in range(m.ngeom)
+                        if int(m.geom_bodyid[g]) == bid and (m.geom_contype[g] or m.geom_conaffinity[g])
+                    ]
+                    if not gids:
+                        gids = [g for g in range(m.ngeom) if int(m.geom_bodyid[g]) == bid]
+                    objects_map[str(role)] = {
+                        "body": root_body,
+                        "geoms": [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or f"geom_{g}" for g in gids[:8]],
+                    }
+        # Capture trash/ashcan receptacle if prompt mentions trash/bin
+        prompt_low = str(self.spec.get("prompt", "")).lower()
+        if any(w in prompt_low for w in ("trash", "bin", "garbage")) and "trash" not in objects_map:
+            for bid in range(m.nbody):
+                bn = m.body(bid).name or ""
+                if bn.startswith("ashcan_") and bn.endswith("_1_0_0"):
+                    gids = [
+                        g for g in range(m.ngeom)
+                        if int(m.geom_bodyid[g]) == bid and (m.geom_contype[g] or m.geom_conaffinity[g])
+                    ]
+                    objects_map["trash_can"] = {
+                        "body": bn,
+                        "geoms": [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or f"geom_{g}" for g in gids[:8]],
+                    }
+                    break
+        target_joint = getattr(env, "target_joint", None)
+        joint_info = None
+        if isinstance(target_joint, str) and target_joint:
+            jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, target_joint)
+            if jid >= 0:
+                jbid = int(m.jnt_bodyid[jid])
+                jbname = m.body(jbid).name or ""
+                gids = [
+                    g for g in range(m.ngeom)
+                    if int(m.geom_bodyid[g]) == jbid and (m.geom_contype[g] or m.geom_conaffinity[g])
+                ]
+                joint_info = {
+                    "joint": target_joint,
+                    "type": "slide" if int(m.jnt_type[jid]) == int(mujoco.mjtJoint.mjJNT_SLIDE) else "hinge",
+                    "range": [float(m.jnt_range[jid, 0]), float(m.jnt_range[jid, 1])],
+                    "axis_local": [float(x) for x in m.jnt_axis[jid]],
+                    "body": jbname,
+                    "geoms": [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or f"geom_{g}" for g in gids[:8]],
+                    "category": getattr(env, "target_category", None),
+                    "lang": getattr(env, "target_lang", None),
+                    "object_name": getattr(env, "target_object_name", None),
+                }
+        return {
+            "task": self.task_id,
+            "prompt": self.spec.get("prompt", ""),
+            "objects": objects_map,
+            "articulated": joint_info,
+        }
 
     def measured(self):
         q, v = self.root_qadr, self.root_vadr

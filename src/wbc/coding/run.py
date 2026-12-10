@@ -415,6 +415,8 @@ def main():
         "hand": hand,
         "camera": args.camera or (targets.camera(target) if targets.is_sim(target) else None),
         "perception_mode": "visual_only",
+        "execution_mode": "llm",
+        "tool_surface": "public_mcp",
         "actor_type": f"llm_{args.interface}",
         "service_tier": args.service_tier,
         "max_decisions": decisions if provider else None,

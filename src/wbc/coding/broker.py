@@ -42,6 +42,29 @@ class RobotBroker:
         self._image_paths: dict[str, str] = {}
         self._sequence = 0
         self._lock = threading.Lock()
+        self.provenance: dict[str, str | None] = {
+            "turn_actor": "llm",
+            "tool_surface": "public_mcp",
+            "stage_id": None,
+            "recovery_trigger": None,
+        }
+
+    def set_provenance(
+        self,
+        *,
+        turn_actor: str | None = None,
+        tool_surface: str | None = None,
+        stage_id: str | None = None,
+        recovery_trigger: str | None = None,
+    ) -> None:
+        """Tag subsequent robot.jsonl turn events with 4-field provenance."""
+        with self._lock:
+            if turn_actor is not None:
+                self.provenance["turn_actor"] = turn_actor
+            if tool_surface is not None:
+                self.provenance["tool_surface"] = tool_surface
+            self.provenance["stage_id"] = stage_id
+            self.provenance["recovery_trigger"] = recovery_trigger
 
     def cache_initial(self, result: dict) -> None:
         """Allow one free replay of the pre-captured initial observation (e.g. MCP first observe)."""
@@ -70,7 +93,18 @@ class RobotBroker:
             self._sequence += 1
             sequence = self._sequence
             programs = self._snapshot(sequence)
-            self._record({"event": "request", "sequence": sequence, "payload": payload, "programs": programs})
+            self._record(
+                {
+                    "event": "request",
+                    "sequence": sequence,
+                    "payload": payload,
+                    "programs": programs,
+                    "turn_actor": self.provenance["turn_actor"],
+                    "tool_surface": self.provenance["tool_surface"],
+                    "stage_id": self.provenance["stage_id"],
+                    "recovery_trigger": self.provenance["recovery_trigger"],
+                }
+            )
             started = time.monotonic()
             try:
                 op, args = self._validate(payload)

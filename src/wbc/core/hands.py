@@ -46,9 +46,20 @@ GRIPPING = frozenset({"dex3", "revo2"})  # hands whose fingers a hand command ca
 GRIP_S = 1.0
 
 
+PROFILE_HANDS = {
+    "g1_rubber_d455": "rubber",
+    "g1_dex3_d455": "dex3",
+    "g1_stock_d435_forearm": "forearm",
+    "g1_revo2_zedmini": "revo2",
+}
+
+
 def hand_name() -> str:
-    """This process's hand: ``WBC_HAND``, else the rubber hand."""
-    name = os.environ.get("WBC_HAND", DEFAULT_HAND)
+    """This process's hand: ``WBC_HAND``, else inferred from ``WBC_PROFILE``, else the rubber hand."""
+    name = os.environ.get("WBC_HAND")
+    if not name:
+        prof = os.environ.get("WBC_PROFILE")
+        name = PROFILE_HANDS.get(prof, DEFAULT_HAND) if prof else DEFAULT_HAND
     if name not in PROMPTS:
         raise ValueError(f"WBC_HAND={name!r}: known hands are {sorted(PROMPTS)}")
     return name

@@ -147,6 +147,10 @@ def _collect_message_images(messages: list[dict]) -> list[str]:
     return imgs
 
 
+class PrivilegedEpisodeError(ValueError):
+    """Raised when an episode uses privileged_teacher or cap_internal tool surfaces."""
+
+
 def _episode_to_turns(
     ep_dir: Path,
     store: ImageStore,
@@ -159,6 +163,17 @@ def _episode_to_turns(
     ep_dir = Path(ep_dir)
     ep_meta = json.loads((ep_dir / "episode.json").read_text())
     perception_mode = ep_meta.get("perception_mode")
+    tool_surface = ep_meta.get("tool_surface")
+    execution_mode = ep_meta.get("execution_mode") or ep_meta.get("actor_type")
+    if (
+        tool_surface in ("privileged_teacher", "cap_internal")
+        or execution_mode in ("robot_dev_teacher", "semi_privileged_teacher")
+        or perception_mode == "privileged_teacher"
+    ):
+        raise PrivilegedEpisodeError(
+            f"refusing to export privileged episode {ep_dir} into Track 2 Fast-RUA "
+            f"(execution_mode={execution_mode!r}, tool_surface={tool_surface!r}, perception_mode={perception_mode!r})"
+        )
     if perception_mode != "visual_only":
         raise ValueError(f"refusing to export episode {ep_dir} without explicit perception_mode='visual_only' (got {perception_mode!r})")
 
@@ -166,6 +181,9 @@ def _episode_to_turns(
     if not robot_log.is_file():
         return [], ep_meta
     raw_events = [json.loads(line) for line in robot_log.read_text().splitlines() if line.strip()]
+    for ev in raw_events:
+        if ev.get("tool_surface") in ("privileged_teacher", "cap_internal"):
+            raise PrivilegedEpisodeError(f"episode {ep_dir} contains non-public turn tool_surface={ev.get('tool_surface')!r}")
     events = _pair_robot_events(raw_events)
     if not events:
         return [], ep_meta
@@ -273,6 +291,7 @@ def export_fast_rua_dataset(
     sft_episodes: list[tuple[str, list[dict]]] = []
     dpo_rows: list[dict] = []
     skipped_non_visual = 0
+    skipped_privileged = 0
 
     for item in episode_entries:
         ep_dir = Path(item["episode_dir"])
@@ -283,6 +302,10 @@ def export_fast_rua_dataset(
             rows, ep_meta = _episode_to_turns(
                 ep_dir, store, images_max=images_max, images_low=images_low, keep_initial=keep_initial
             )
+        except PrivilegedEpisodeError:
+            skipped_privileged += 1
+            skipped_non_visual += 1
+            continue
         except ValueError:
             skipped_non_visual += 1
             continue
@@ -332,6 +355,7 @@ def export_fast_rua_dataset(
         "dpo_candidates": len(dpo_rows),
         "unique_images": len(store.seen),
         "skipped_non_visual": skipped_non_visual,
+        "skipped_privileged": skipped_privileged,
     }
     (out_dir / "manifest.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

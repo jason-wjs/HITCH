@@ -1,0 +1,740 @@
+"""Six reusable semi-privileged whole-body primitives with active look-before-act and arc-length retiming.
+
+All motions execute through HITCH's standard ``RobotBroker`` -> WBC -> HEFT pipeline (zero state teleport,
+zero weld constraints). Every call is stamped with 4-field provenance (``tool_surface="privileged_teacher"``)
+so Track 1 (VLA) admits verified trajectories while Track 2 (Fast-RUA SFT) strictly isolates them.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+import numpy as np
+
+from wbc.coding.broker import RobotBroker
+from wbc.dev.oracle import SceneOracle
+
+
+def retime_waypoints(
+    start_xyz: np.ndarray,
+    waypoints: list[dict[str, Any]],
+    *,
+    ref_speed_m_s: float = 0.22,
+    min_dur_s: float = 0.45,
+    max_dur_s: float = 4.0,
+) -> list[dict[str, Any]]:
+    """Assign smooth arc-length-proportional ``duration_s`` to a chain of hand waypoints (V_pace)."""
+    prev = np.asarray(start_xyz, dtype=float)
+    out = []
+    for wp in waypoints:
+        pos = np.asarray(wp["position"], dtype=float)
+        dist = float(np.linalg.norm(pos - prev))
+        dur = float(np.clip(dist / max(ref_speed_m_s, 0.05), min_dur_s, max_dur_s))
+        item = dict(wp)
+        item["position"] = [round(float(v), 4) for v in pos]
+        item["duration_s"] = round(dur, 2)
+        out.append(item)
+        prev = pos
+    return out
+
+
+def _clamp_walk_step(dx: float, dy: float, max_step: float = 0.70) -> tuple[float, float]:
+    dist = math.hypot(dx, dy)
+    if dist <= max_step or dist < 1e-6:
+        return dx, dy
+    scale = max_step / dist
+    return dx * scale, dy * scale
+
+
+def _round5(deg: float, lo: int, hi: int) -> int:
+    val = int(round(deg / 5.0) * 5)
+    return max(lo, min(hi, val))
+
+
+class SemiPrivilegedEnv:
+    """High-level Robot-Dev execution harness exposing 6 general whole-body primitives."""
+
+    def __init__(
+        self,
+        broker: RobotBroker,
+        oracle: SceneOracle,
+        *,
+        turn_actor: str = "semi_privileged_teacher",
+        tool_surface: str = "privileged_teacher",
+    ):
+        self.broker = broker
+        self.oracle = oracle
+        self.turn_actor = turn_actor
+        self.tool_surface = tool_surface
+        self.broker.set_provenance(turn_actor=turn_actor, tool_surface=tool_surface, stage_id="init")
+        self.last_obs: dict = {}
+        self.obs_id: str = ""
+        self.stage_trace: list[dict] = []
+        self.observe(stage_id="init")
+
+    # ------------------------------------------------------------------ core helpers
+    def set_stage(self, stage_id: str, *, recovery_trigger: str | None = None) -> None:
+        self.broker.set_provenance(
+            turn_actor=self.turn_actor,
+            tool_surface=self.tool_surface,
+            stage_id=stage_id,
+            recovery_trigger=recovery_trigger,
+        )
+
+    def is_terminal(self) -> bool:
+        if self.broker.finished is not None:
+            return True
+        b = self.oracle.check_benchmark_terminal()
+        return bool(b and b.get("terminal"))
+
+    def _obs_height_m(self) -> float | None:
+        obs = self.last_obs.get("observation") or {}
+        body = obs.get("body") or {}
+        h = body.get("height_m")
+        return float(h) if h is not None else None
+
+    def _palm_obs(self, side: str) -> np.ndarray:
+        obs = self.last_obs.get("observation") or {}
+        hands = obs.get("hands") or {}
+        h = hands.get(side) or {}
+        if "palm_xyz" in h:
+            return np.asarray(h["palm_xyz"], dtype=float)
+        rp = self.oracle.robot_pose(obs_height_m=self._obs_height_m())
+        if side in rp["palms_world"]:
+            return self.oracle.world_to_obs(rp["palms_world"][side], obs_height_m=self._obs_height_m())
+        return np.array([0.22, 0.20 if side == "left" else -0.20, 0.85], dtype=float)
+
+    def observe(self, *, stage_id: str | None = None) -> dict:
+        if stage_id is not None:
+            self.set_stage(stage_id)
+        res = self.broker.dispatch({"op": "observe", "args": {}})
+        self.last_obs = res
+        self.obs_id = str(res["observation_id"])
+        return res
+
+    def execute(self, request: dict, *, stage_id: str | None = None, recovery_trigger: str | None = None) -> dict:
+        if self.is_terminal():
+            return {"terminal": True, "moved": False}
+        if stage_id is not None:
+            self.set_stage(stage_id, recovery_trigger=recovery_trigger)
+        res = self.broker.dispatch({"op": "execute", "args": {"request": request, "observation_id": self.obs_id}})
+        self.last_obs = res
+        self.obs_id = str(res["observation_id"])
+        self.stage_trace.append(
+            {
+                "stage_id": self.broker.provenance.get("stage_id"),
+                "recovery_trigger": recovery_trigger,
+                "moved": bool(res.get("moved")),
+                "refused": res.get("refused"),
+            }
+        )
+        return res
+
+    def finish(self, success: bool, summary: str) -> dict:
+        if self.broker.finished is not None:
+            return self.broker.finished
+        self.set_stage("finish")
+        return self.broker.dispatch({"op": "finish", "args": {"success": bool(success), "summary": str(summary)}})
+
+    def turn_in_place(self, yaw_deg: float, *, stage_id: str = "turn", recovery_trigger: str | None = None) -> dict:
+        """Rotate in place in safe <=90 deg increments."""
+        rem = ((yaw_deg + 180.0) % 360.0) - 180.0
+        res: dict = {"moved": False}
+        while abs(rem) > 6.0 and not self.is_terminal():
+            step = max(-90, min(90, int(round(rem))))
+            res = self.execute(
+                {"walk": {"target": [0.0, 0.0], "turn_deg": step}},
+                stage_id=stage_id,
+                recovery_trigger=recovery_trigger,
+            )
+            rem -= step
+            if not res.get("moved"):
+                break
+        return res
+
+    def home_hands(self, *, open_fingers: bool = False, stage_id: str = "home") -> dict:
+        cmd_l: dict[str, Any] = {"home": True}
+        cmd_r: dict[str, Any] = {"home": True}
+        if open_fingers:
+            cmd_l["grip"] = "open"
+            cmd_r["grip"] = "open"
+        return self.execute({"hands": {"left": cmd_l, "right": cmd_r}}, stage_id=stage_id)
+
+    # ------------------------------------------------------------------ 6 general primitives
+    def approach_and_look(
+        self,
+        role: str,
+        *,
+        stand_dist: float = 0.50,
+        lateral_offset: float = 0.0,
+        max_steps: int = 8,
+        height: float | None = None,
+        torso_pitch_deg: int | None = None,
+        keep_hand_side: str | None = None,
+        is_articulated: bool = False,
+        stage_id: str | None = None,
+    ) -> dict:
+        """Primitive 1: Walk to a reachable stand pose facing ``role`` and actively verify ZED Mini visibility."""
+        stage = stage_id or f"approach_look:{role}"
+        self.set_stage(stage)
+
+        for step_i in range(max_steps):
+            if self.is_terminal():
+                break
+            info = (
+                self.oracle.query_articulated(role, obs_height_m=self._obs_height_m())
+                if is_articulated
+                else self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+            )
+            obs_pt = np.asarray(info["handle_obs"] if is_articulated else info["center_obs"], dtype=float)
+            vis = self.oracle.query_visibility(role)
+            dist = float(math.hypot(obs_pt[0], obs_pt[1]))
+            bearing = math.degrees(math.atan2(obs_pt[1], obs_pt[0]))
+
+            # Desired robot destination in current O frame: stop stand_dist before target along target vector
+            if dist > 1e-4:
+                ux, uy = obs_pt[0] / dist, obs_pt[1] / dist
+            else:
+                ux, uy = 1.0, 0.0
+            # Lateral offset (+left) shifts robot left so object sits toward robot's right (-y) when lateral_offset > 0
+            goal_x = obs_pt[0] - ux * stand_dist - uy * lateral_offset
+            goal_y = obs_pt[1] - uy * stand_dist + ux * lateral_offset
+            goal_dist = math.hypot(goal_x, goal_y)
+            expected_bearing = math.degrees(math.atan2(-lateral_offset, max(stand_dist, 0.20)))
+
+            # Check if we are already close, aligned, and clearly seeing target
+            if goal_dist <= 0.15 and abs(bearing - expected_bearing) <= 22.0 and vis["visible"]:
+                if height is not None or torso_pitch_deg is not None:
+                    req: dict[str, Any] = {"body_duration_s": 1.2}
+                    if height is not None:
+                        req["height"] = round(float(np.clip(height, 0.48, 0.78)), 3)
+                    if torso_pitch_deg is not None:
+                        req["torso"] = {"pitch_deg": _round5(torso_pitch_deg, 0, 45), "yaw_deg": 0}
+                    if keep_hand_side:
+                        req["hands"] = {keep_hand_side: {"follow": "root"}}
+                    self.execute(req, stage_id=stage)
+                return {"ok": True, "visibility": self.oracle.query_visibility(role), "geometry": info, "steps": step_i}
+
+            # If target is behind or far off-axis (> 50 deg), turn cleanly toward it (<=110 deg keeps yaw gyro < 150 deg/s)
+            if abs(bearing) > 50.0:
+                trig = "target_out_of_fov" if not vis["visible"] else None
+                turn_step = max(-110, min(110, int(round(bearing))))
+                req = {
+                    "walk": {"target": [0.0, 0.0], "turn_deg": turn_step},
+                    "torso": {"pitch_deg": 0, "yaw_deg": 0},
+                }
+                if keep_hand_side:
+                    req["hands"] = {keep_hand_side: {"follow": "root"}}
+                res = self.execute(req, stage_id=stage, recovery_trigger=trig)
+                if not res.get("moved") and keep_hand_side and not self.is_terminal():
+                    # If the outstretched hand hits IK limits during torso straighten + turn, tuck hand comfortably first
+                    ys = 1.0 if keep_hand_side == "left" else -1.0
+                    p0 = self._palm_obs(keep_hand_side)
+                    tuck = [0.24, round(ys * 0.18, 3), round(float(np.clip(p0[2], 0.84, 0.98)), 3)]
+                    wps_tuck = retime_waypoints(p0, [{"position": tuck}], ref_speed_m_s=0.28, min_dur_s=0.6)
+                    self.execute(
+                        {"hands": {keep_hand_side: {"waypoints": wps_tuck}}, "torso": {"pitch_deg": 0, "yaw_deg": 0}, "body_duration_s": 0.8},
+                        stage_id=stage,
+                        recovery_trigger="tuck_hand_before_turn",
+                    )
+                continue
+
+            # Otherwise walk smoothly toward stand pose while turning cleanly toward target
+            wx, wy = _clamp_walk_step(goal_x, goal_y, max_step=1.15)
+            rem_x, rem_y = obs_pt[0] - wx, obs_pt[1] - wy
+            end_bearing = (
+                math.degrees(math.atan2(rem_y, rem_x))
+                if math.hypot(rem_x, rem_y) > 0.18
+                else bearing
+            )
+            turn_deg = max(-60, min(60, int(round(end_bearing))))
+            req = {
+                "walk": {"target": [round(wx, 3), round(wy, 3)], "turn_deg": turn_deg},
+                "torso": {"pitch_deg": 0, "yaw_deg": 0},
+            }
+            if keep_hand_side:
+                req["hands"] = {keep_hand_side: {"follow": "root"}}
+            res = self.execute(req, stage_id=stage)
+            if not res.get("moved") and res.get("refused"):
+                # Obstacle or stride refusal: try shorter cautious sidestep or pure turn
+                sx, sy = _clamp_walk_step(goal_x, goal_y, max_step=0.28)
+                req_retry: dict[str, Any] = {"walk": {"target": [round(sx, 3), round(sy, 3)], "turn_deg": turn_deg}}
+                if keep_hand_side:
+                    req_retry["hands"] = {keep_hand_side: {"follow": "root"}}
+                self.execute(req_retry, stage_id=stage, recovery_trigger="walk_refused_retry")
+
+        # Active head/torso gaze refinement if target is still outside ZED Mini FOV (e.g. very close/low)
+        vis = self.oracle.query_visibility(role)
+        if not vis["visible"] and not self.is_terminal():
+            info = (
+                self.oracle.query_articulated(role, obs_height_m=self._obs_height_m())
+                if is_articulated
+                else self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+            )
+            obs_pt = np.asarray(info["handle_obs"] if is_articulated else info["center_obs"], dtype=float)
+            # If too close (<0.32 m) or low, back up slightly or pitch torso forward to put it in ZED's 45-deg view
+            if obs_pt[0] < 0.35:
+                req = {"walk": {"target": [-0.18, 0.0], "turn_deg": 0}}
+                if keep_hand_side:
+                    req["hands"] = {keep_hand_side: {"follow": "root"}}
+                self.execute(req, stage_id=stage, recovery_trigger="too_close_reobserve")
+            elif obs_pt[2] < 0.72:
+                req = {"torso": {"pitch_deg": 15, "yaw_deg": 0}, "body_duration_s": 1.0}
+                if keep_hand_side:
+                    req["hands"] = {keep_hand_side: {"follow": "root"}}
+                self.execute(req, stage_id=stage, recovery_trigger="low_target_reobserve")
+            vis = self.oracle.query_visibility(role)
+        return {"ok": bool(vis["visible"]), "visibility": vis, "steps": max_steps}
+
+    def grasp_aligned(
+        self,
+        role: str,
+        *,
+        hand: str = "auto",
+        preset: str = "power",
+        pre_offset_xy: float = 0.08,
+        pre_offset_z: float = 0.05,
+        grasp_x_offset: float = -0.015,
+        grasp_z_offset: float = 0.0,
+        palm: str = "angled",
+        stand_dist: float = 0.40,
+        torso_pitch_deg: int | None = None,
+        stage_id: str | None = None,
+    ) -> dict:
+        """Primitive 2: Enforce visibility, align 6D palm pose (default 40-deg Revo2 scoop), and execute retimed grasp."""
+        stage = stage_id or f"grasp:{role}"
+        self.set_stage(stage)
+
+        # Hard semi-privileged guard: MUST clearly observe target before reaching!
+        vis = self.oracle.query_visibility(role)
+        if not vis["visible"]:
+            self.approach_and_look(role, stand_dist=stand_dist, stage_id=f"reobserve:{role}")
+            vis = self.oracle.query_visibility(role)
+            if not vis["visible"]:
+                return {"ok": False, "reason": "target_not_visible_before_grasp", "visibility": vis}
+
+        geom = self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+        c = np.asarray(geom["center_obs"], dtype=float)
+        side = ("left" if c[1] >= 0.0 else "right") if hand == "auto" else hand
+        y_sign = 1.0 if side == "left" else -1.0
+
+        # Align target laterally only when outside Revo2's verified arm sweet spot (y in [-0.26, +0.02] for right)
+        low_target = float(c[2]) < 0.72
+        desired_x = min(0.34 if low_target else max(0.39, stand_dist), max(0.30, stand_dist))
+        max_x = max(0.42, stand_dist + 0.02)
+        desired_y = y_sign * 0.12
+        need_x = c[0] > max_x or c[0] < 0.23
+        need_y = (side == "right" and (c[1] > 0.02 or c[1] < -0.26)) or (
+            side == "left" and (c[1] < -0.02 or c[1] > 0.26)
+        )
+        if need_x or need_y:
+            dx = float(c[0] - desired_x) if need_x else 0.0
+            dy = float(c[1] - desired_y) if need_y else 0.0
+            dx, dy = _clamp_walk_step(dx, dy, max_step=0.28)
+            if math.hypot(dx, dy) > 0.04:
+                self.execute({"walk": {"target": [round(dx, 3), round(dy, 3)], "turn_deg": 0}}, stage_id=f"align_reach:{role}")
+                geom = self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+                c = np.asarray(geom["center_obs"], dtype=float)
+
+        def _build_grasp_req(cur_c: np.ndarray, cur_half: np.ndarray, extra_lean: int = 0, force_height: float | None = None):
+            is_tall = float(cur_half[2]) >= 0.045
+            if palm == "angled":
+                # Unified verified 40-deg Revo2 scoop orientation (27/27 locked); for tall cans/boxes aim at upper barrel
+                # so the palm clears the desk standing upright without crouch-induced PD lag!
+                normal_vec = np.array([0.0, -y_sign * 0.766, -0.643], dtype=float)
+                pocket_d = float(np.clip(float(cur_half[1]) * 0.65, 0.016, 0.026))
+                z_bias = min(0.032, float(cur_half[2]) * 0.48) if is_tall else 0.0
+                orient: dict[str, Any] = {"normal": [round(float(v), 4) for v in normal_vec], "fingers": [1.0, 0.0, 0.0]}
+                g_pt = np.array(
+                    [
+                        float(cur_c[0] + grasp_x_offset),
+                        float(cur_c[1] - normal_vec[1] * pocket_d),
+                        float(cur_c[2] + z_bias - normal_vec[2] * pocket_d + grasp_z_offset),
+                    ],
+                    dtype=float,
+                )
+            else:
+                orient = {"palm": palm}
+                palm_y_off = y_sign * min(0.038, max(0.018, float(cur_half[1]) - 0.002)) if palm == "inward" else 0.0
+                g_pt = np.array(
+                    [
+                        float(cur_c[0] + grasp_x_offset),
+                        float(cur_c[1] + palm_y_off),
+                        float(cur_c[2] + grasp_z_offset),
+                    ],
+                    dtype=float,
+                )
+            if side == "right" and g_pt[1] > 0.02:
+                g_pt[1] = 0.02
+            elif side == "left" and g_pt[1] < -0.02:
+                g_pt[1] = -0.02
+
+            cur_h = float(self._obs_height_m() or 0.75)
+            sh_est = np.array([0.0, y_sign * 0.16, cur_h + 0.28], dtype=float)
+            sh_dist = float(np.linalg.norm(g_pt - sh_est))
+            if torso_pitch_deg is not None:
+                l_deg = _round5(torso_pitch_deg + extra_lean, 0, 35)
+            elif sh_dist > 0.46 or g_pt[0] > 0.42:
+                l_deg = _round5(15 + extra_lean, 0, 35)
+            elif g_pt[0] > 0.39 or extra_lean > 0:
+                l_deg = _round5(10 + extra_lean, 0, 35)
+            else:
+                l_deg = 0
+
+            t_h = force_height
+            if t_h is None and (g_pt[2] < 0.65 or sh_dist > 0.505):
+                t_h = round(float(np.clip(g_pt[2] - 0.02, 0.58, 0.70)), 3)
+
+            s_palm = self._palm_obs(side)
+            clear_z = min(1.13, max(float(g_pt[2]) + 0.12, float(s_palm[2]) + 0.12))
+            clear_pt = np.array([0.26, float(y_sign * 0.22), float(clear_z)], dtype=float)
+            pre_pt = np.array(
+                [
+                    float(max(0.22, g_pt[0] - (0.04 if is_tall else pre_offset_xy))),
+                    float(g_pt[1] + y_sign * 0.03),
+                    float(min(1.14, g_pt[2] + (0.09 if is_tall else pre_offset_z))),
+                ],
+                dtype=float,
+            )
+            raw_wps = []
+            if float(s_palm[2]) < float(g_pt[2]) - 0.08:
+                raw_wps.append({"position": clear_pt.tolist(), "orientation": orient})
+            raw_wps.append({"position": pre_pt.tolist(), "orientation": orient})
+            raw_wps.append({"position": g_pt.tolist(), "orientation": orient})
+            w = retime_waypoints(s_palm, raw_wps, ref_speed_m_s=0.22)
+            rq: dict[str, Any] = {"hands": {side: {"waypoints": w, "grip": preset}}}
+            if l_deg > 0:
+                rq["torso"] = {"pitch_deg": l_deg, "yaw_deg": 0}
+                rq["body_duration_s"] = 1.4
+            if t_h is not None:
+                rq["height"] = t_h
+                rq["body_duration_s"] = 1.4
+            return rq, g_pt, l_deg
+
+        half = np.asarray(geom["half_extents"], dtype=float)
+        req, grasp_pt, lean_deg = _build_grasp_req(c, half)
+        res = self.execute(req, stage_id=stage)
+        if not res.get("moved") and not self.is_terminal():
+            # Automatic reach recovery: honor planner's suggested XY shift if present, else add lean + mild dip
+            m_sug = re.search(r"moving the body by about \(\s*([+-]?[0-9.]+),\s*([+-]?[0-9.]+)\s*\)", str(res.get("text", "")))
+            if m_sug:
+                sdx, sdy = _clamp_walk_step(float(m_sug.group(1)), float(m_sug.group(2)), max_step=0.16)
+                if math.hypot(sdx, sdy) > 0.02:
+                    self.execute(
+                        {"walk": {"target": [round(sdx, 3), round(sdy, 3)], "turn_deg": 0}},
+                        stage_id=f"align_reach_retry:{role}",
+                        recovery_trigger="grasp_ik_step_adjust",
+                    )
+                    geom = self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+                    c = np.asarray(geom["center_obs"], dtype=float)
+                    half = np.asarray(geom["half_extents"], dtype=float)
+            req_retry, grasp_pt, lean_deg = _build_grasp_req(
+                c, half, extra_lean=10, force_height=(0.68 if grasp_pt[2] < 0.72 else None)
+            )
+            res = self.execute(req_retry, stage_id=stage, recovery_trigger="grasp_ik_torso_lean")
+        dist_after = self.oracle.query_contact(role, side=side)
+        return {
+            "ok": bool(res.get("moved") and dist_after <= 0.08),
+            "side": side,
+            "contact_dist_m": round(dist_after, 4),
+            "grasp_obs": grasp_pt.tolist(),
+            "lean_deg": lean_deg,
+            "result": res,
+        }
+
+    def lift_and_hold(
+        self,
+        hand: str,
+        *,
+        delta_z: float = 0.34,
+        hold_s: float = 1.2,
+        stand_height: float | None = 0.75,
+        retract_x: float = 0.06,
+        straighten_torso: bool = True,
+        stage_id: str = "lift_hold",
+    ) -> dict:
+        """Primitive 3: Smoothly lift grasped object by ``delta_z`` and hold steady."""
+        self.set_stage(stage_id)
+        p0 = self._palm_obs(hand)
+        target_z = float(np.clip(p0[2] + delta_z, 0.78, 1.38))
+        p1 = np.array([max(0.22, min(0.36, p0[0] - retract_x)), p0[1], target_z], dtype=float)
+        wps = retime_waypoints(p0, [{"position": p1.tolist()}], ref_speed_m_s=0.22, min_dur_s=0.9)
+        req: dict[str, Any] = {"hands": {hand: {"waypoints": wps}}, "wait_s": round(float(max(0.2, hold_s)), 2)}
+        if straighten_torso:
+            req["torso"] = {"pitch_deg": 0, "yaw_deg": 0}
+            req["body_duration_s"] = 1.2
+        if stand_height is not None and (self._obs_height_m() or 0.75) < stand_height - 0.03:
+            req["height"] = round(float(stand_height), 3)
+            req["body_duration_s"] = 1.2
+        res = self.execute(req, stage_id=stage_id)
+        return {"ok": bool(res.get("moved")), "hand": hand, "target_z": round(target_z, 3), "result": res}
+
+    def place_on_or_in(
+        self,
+        hand: str,
+        dest_role: str,
+        *,
+        clearance_z: float = 0.14,
+        drop_z_offset: float = 0.05,
+        stand_dist: float = 0.48,
+        release_preset: str = "open",
+        stage_id: str | None = None,
+    ) -> dict:
+        """Primitive 4: Actively observe destination container/surface, move above, lower, release, retreat."""
+        stage = stage_id or f"place:{dest_role}"
+        self.set_stage(stage)
+
+        # Enforce pre-place V_vis: make sure destination is clearly visible before lowering!
+        vis = self.oracle.query_visibility(dest_role)
+        geom = self.oracle.query_object_geometry(dest_role, obs_height_m=self._obs_height_m())
+        if (not vis["visible"]) or geom["dist_xy_m"] > stand_dist + 0.18 or abs(geom["bearing_deg"]) > 28.0:
+            self.approach_and_look(
+                dest_role,
+                stand_dist=stand_dist,
+                keep_hand_side=hand,
+                stage_id=f"approach_dest:{dest_role}",
+            )
+            geom = self.oracle.query_object_geometry(dest_role, obs_height_m=self._obs_height_m())
+
+        c = np.asarray(geom["center_obs"], dtype=float)
+        half = np.asarray(geom["half_extents"], dtype=float)
+        y_sign = 1.0 if hand == "left" else -1.0
+        # Keep destination comfortably inside the 0.51 m arm sphere without wasting a step when already reachable
+        if c[0] > 0.43 or abs(c[1] - y_sign * 0.14) > 0.24:
+            dx, dy = _clamp_walk_step(max(-0.15, float(c[0] - 0.35)), float(c[1] - y_sign * 0.14), max_step=0.35)
+            if math.hypot(dx, dy) > 0.05:
+                self.execute(
+                    {"walk": {"target": [round(dx, 3), round(dy, 3)], "turn_deg": 0}, "hands": {hand: {"follow": "root"}}},
+                    stage_id=f"align_dest:{dest_role}",
+                )
+                geom = self.oracle.query_object_geometry(dest_role, obs_height_m=self._obs_height_m())
+                c = np.asarray(geom["center_obs"], dtype=float)
+                half = np.asarray(geom["half_extents"], dtype=float)
+
+        def _build_place_req(cur_c: np.ndarray, cur_half: np.ndarray, extra_lean: int = 0):
+            top_z = float(cur_c[2] + cur_half[2])
+            target_x = float(cur_c[0] - 0.015)
+            target_y = float(cur_c[1] + y_sign * 0.018)
+            if hand == "right" and target_y > 0.04:
+                target_y = 0.04
+            elif hand == "left" and target_y < -0.04:
+                target_y = -0.04
+            above = np.array([target_x, target_y, top_z + clearance_z], dtype=float)
+            drop = np.array([target_x, target_y, top_z + drop_z_offset], dtype=float)
+            l_deg = _round5((20 if drop[0] > 0.40 else (10 if drop[0] > 0.35 else 0)) + extra_lean, 0, 40)
+            p0 = self._palm_obs(hand)
+            w = retime_waypoints(
+                p0,
+                [{"position": above.tolist()}, {"position": drop.tolist()}],
+                ref_speed_m_s=0.22,
+            )
+            rq: dict[str, Any] = {"hands": {hand: {"waypoints": w, "grip": release_preset}}, "wait_s": 0.4}
+            if l_deg > 0:
+                rq["torso"] = {"pitch_deg": l_deg, "yaw_deg": 0}
+                rq["body_duration_s"] = 1.2
+            if drop[2] < 0.65:
+                rq["height"] = round(float(np.clip(drop[2] - 0.04, 0.56, 0.72)), 3)
+                rq["body_duration_s"] = 1.2
+            return rq
+
+        req = _build_place_req(c, half)
+        res = self.execute(req, stage_id=stage)
+        if not res.get("moved") and not self.is_terminal():
+            m_sug = re.search(r"moving the body by about \(\s*([+-]?[0-9.]+),\s*([+-]?[0-9.]+)\s*\)", str(res.get("text", "")))
+            if m_sug:
+                sdx, sdy = _clamp_walk_step(float(m_sug.group(1)), float(m_sug.group(2)), max_step=0.16)
+                if math.hypot(sdx, sdy) > 0.02:
+                    self.execute(
+                        {"walk": {"target": [round(sdx, 3), round(sdy, 3)], "turn_deg": 0}, "hands": {hand: {"follow": "root"}}},
+                        stage_id=f"align_dest_retry:{dest_role}",
+                        recovery_trigger="place_ik_step_adjust",
+                    )
+                    geom = self.oracle.query_object_geometry(dest_role, obs_height_m=self._obs_height_m())
+                    c = np.asarray(geom["center_obs"], dtype=float)
+                    half = np.asarray(geom["half_extents"], dtype=float)
+            req_retry = _build_place_req(c, half, extra_lean=15)
+            res = self.execute(req_retry, stage_id=stage, recovery_trigger="place_ik_torso_lean")
+
+        # Smooth upward retreat clear of the placed object
+        if not self.is_terminal():
+            p_after = self._palm_obs(hand)
+            retreat = np.array([max(0.20, p_after[0] - 0.08), p_after[1], p_after[2] + 0.12], dtype=float)
+            ret_wps = retime_waypoints(p_after, [{"position": retreat.tolist()}], ref_speed_m_s=0.25)
+            self.execute({"hands": {hand: {"waypoints": ret_wps}}, "torso": {"pitch_deg": 0, "yaw_deg": 0}, "body_duration_s": 1.0}, stage_id=f"retreat:{dest_role}")
+        return {"ok": bool(res.get("moved")), "destination": dest_role, "result": res}
+
+    def articulate_joint(
+        self,
+        role_or_joint: str | None = None,
+        *,
+        target_fraction: float = 0.75,
+        hand: str = "auto",
+        pull_steps: int = 3,
+        stand_dist: float = 0.52,
+        stage_id: str = "articulate",
+    ) -> dict:
+        """Primitive 5: Approach & observe articulated handle, grasp, and pull/push along exact slide/hinge trajectory."""
+        self.set_stage(stage_id)
+        art = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+        role_label = role_or_joint or "drawer"
+        if not self.oracle.query_visibility(role_label)["visible"] or art["dist_xy_m"] > stand_dist + 0.16:
+            self.approach_and_look(role_label, stand_dist=stand_dist, is_articulated=True, stage_id=f"approach:{role_label}")
+            art = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+
+        h_obs = np.asarray(art["handle_obs"], dtype=float)
+        side = ("left" if h_obs[1] >= 0.0 else "right") if hand == "auto" else hand
+        y_sign = 1.0 if side == "left" else -1.0
+        # Align laterally so handle sits comfortably inside Revo2 arm reach (y near +/-0.12)
+        if abs(h_obs[1] - y_sign * 0.12) > 0.08 or h_obs[0] > 0.45:
+            dx = float(h_obs[0] - 0.38) if h_obs[0] > 0.45 else 0.0
+            dy = float(h_obs[1] - y_sign * 0.12)
+            dx, dy = _clamp_walk_step(dx, dy, max_step=0.28)
+            if math.hypot(dx, dy) > 0.04:
+                self.execute({"walk": {"target": [round(dx, 3), round(dy, 3)], "turn_deg": 0}}, stage_id=f"{stage_id}:align_handle")
+                art = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+                h_obs = np.asarray(art["handle_obs"], dtype=float)
+
+        pull_obs = self.oracle.world_vec_to_obs(np.asarray(art["pull_dir_world"], dtype=float))
+        p_norm = float(np.linalg.norm(pull_obs))
+        if p_norm > 1e-6:
+            pull_obs /= p_norm
+
+        # 1) Hook onto handle bar cleanly from above-front so curled fingers wrap behind the bar!
+        orient_h = {"palm": "down"} if art["type"] == "slide" else {"palm": "inward"}
+        # For a slide handle protruding toward -x (pull_obs ~ [-1,0,0]), palm sits close behind & above the bar
+        # so open fingers extend forward PAST the bar (+x), then power-grip hooks firmly behind the handle bar!
+        pre = np.array([float(h_obs[0] - 0.07), float(h_obs[1]), float(h_obs[2] + 0.07)], dtype=float)
+        grasp = np.array([float(h_obs[0] - 0.03), float(h_obs[1]), float(h_obs[2] + 0.02)], dtype=float)
+        if side == "right" and grasp[1] > -0.07:
+            grasp[1] = pre[1] = -0.07
+        elif side == "left" and grasp[1] < 0.07:
+            grasp[1] = pre[1] = 0.07
+
+        p0 = self._palm_obs(side)
+        wps_grasp = retime_waypoints(
+            p0,
+            [
+                {"position": pre.tolist(), "orientation": orient_h},
+                {"position": grasp.tolist(), "orientation": orient_h},
+            ],
+            ref_speed_m_s=0.22,
+        )
+        req: dict[str, Any] = {"hands": {side: {"waypoints": wps_grasp, "grip": "power"}}}
+        if grasp[2] < 0.65:
+            req["height"] = round(float(np.clip(grasp[2] - 0.05, 0.54, 0.72)), 3)
+            req["body_duration_s"] = 1.2
+        self.execute(req, stage_id=f"{stage_id}:grasp_handle")
+
+        # 2) Compute compliant pull/push trajectory along exact slide axis or hinge arc
+        lo, hi = art["range"]
+        target_q = lo + target_fraction * (hi - lo)
+        delta_q = target_q - art["qpos"]
+        if art["type"] == "slide" and delta_q > 0 and pull_obs[0] < -0.5:
+            # Whole-body linear stepback while holding the hooked handle keeps palm level at handle height
+            # without arm-retraction slip, smoothly opening the drawer past target_fraction and holding 1.1 s.
+            step_back = float(np.clip(abs(delta_q) + 0.06, 0.14, 0.24))
+            res = self.execute(
+                {
+                    "walk": {"target": [round(-step_back, 3), 0.0], "turn_deg": 0},
+                    "hands": {side: {"follow": "root"}},
+                    "wait_s": 1.1,
+                },
+                stage_id=f"{stage_id}:pull",
+            )
+            art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+        else:
+            pull_wps = []
+            if art["type"] == "slide":
+                total_disp = float(np.clip(abs(delta_q) + 0.05, 0.14, 0.26))
+                sign = 1.0 if delta_q >= 0 else -1.0
+                for k in range(1, pull_steps + 1):
+                    frac = k / pull_steps
+                    pt = grasp + (sign * pull_obs) * (total_disp * frac)
+                    pt[0] = max(0.16, float(pt[0]))
+                    pull_wps.append({"position": pt.tolist(), "orientation": orient_h})
+            else:
+                anchor_obs = self.oracle.world_to_obs(
+                    np.asarray(art["anchor_world"], dtype=float), obs_height_m=self._obs_height_m()
+                )
+                r_vec = grasp[:2] - anchor_obs[:2]
+                for k in range(1, pull_steps + 1):
+                    ang = delta_q * (k / pull_steps)
+                    c, s = math.cos(ang), math.sin(ang)
+                    nx = anchor_obs[0] + c * r_vec[0] - s * r_vec[1]
+                    ny = anchor_obs[1] + s * r_vec[0] + c * r_vec[1]
+                    pull_wps.append({"position": [max(0.16, nx), ny, float(grasp[2])], "orientation": orient_h})
+
+            wps_pull = retime_waypoints(self._palm_obs(side), pull_wps, ref_speed_m_s=0.16, min_dur_s=0.50)
+            res = self.execute({"hands": {side: {"waypoints": wps_pull}}, "wait_s": 1.1}, stage_id=f"{stage_id}:pull")
+            art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+        return {
+            "ok": bool(art_after["open_fraction"] >= target_fraction * 0.80),
+            "open_fraction": art_after["open_fraction"],
+            "qpos": art_after["qpos"],
+            "result": res,
+        }
+
+    def bimanual_carry(
+        self,
+        role: str,
+        *,
+        dest_xy_world: tuple[float, float] | None = None,
+        lift_delta_z: float = 0.22,
+        hold_s: float = 1.2,
+        stand_dist: float = 0.54,
+        stage_id: str = "bimanual_carry",
+    ) -> dict:
+        """Primitive 6: Dual-arm inward squeeze lift (+ optional carry to destination XY and release)."""
+        self.set_stage(stage_id)
+        self.approach_and_look(role, stand_dist=stand_dist, stage_id=f"{stage_id}:approach")
+        geom = self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
+        c = np.asarray(geom["center_obs"], dtype=float)
+        half = np.asarray(geom["half_extents"], dtype=float)
+        squeeze_y = max(0.04, float(half[1]) - 0.015)
+
+        l_pre = [float(c[0] - 0.08), float(c[1] + half[1] + 0.08), float(c[2] + 0.04)]
+        r_pre = [float(c[0] - 0.08), float(c[1] - half[1] - 0.08), float(c[2] + 0.04)]
+        l_grip = [float(c[0]), float(c[1] + squeeze_y), float(c[2])]
+        r_grip = [float(c[0]), float(c[1] - squeeze_y), float(c[2])]
+        l_lift = [float(c[0] - 0.04), float(c[1] + squeeze_y), float(c[2] + lift_delta_z)]
+        r_lift = [float(c[0] - 0.04), float(c[1] - squeeze_y), float(c[2] + lift_delta_z)]
+
+        l_wps = retime_waypoints(
+            self._palm_obs("left"),
+            [
+                {"position": l_pre, "orientation": {"palm": "inward"}},
+                {"position": l_grip, "orientation": {"palm": "inward"}},
+                {"position": l_lift, "orientation": {"palm": "inward"}},
+            ],
+            ref_speed_m_s=0.18,
+        )
+        r_wps = retime_waypoints(
+            self._palm_obs("right"),
+            [
+                {"position": r_pre, "orientation": {"palm": "inward"}},
+                {"position": r_grip, "orientation": {"palm": "inward"}},
+                {"position": r_lift, "orientation": {"palm": "inward"}},
+            ],
+            ref_speed_m_s=0.18,
+        )
+        req: dict[str, Any] = {
+            "hands": {"left": {"waypoints": l_wps, "grip": "power"}, "right": {"waypoints": r_wps, "grip": "power"}},
+            "wait_s": round(float(hold_s), 2),
+        }
+        if c[2] < 0.65:
+            req["height"] = round(float(np.clip(c[2] - 0.02, 0.50, 0.72)), 3)
+            req["body_duration_s"] = 1.4
+        res = self.execute(req, stage_id=f"{stage_id}:lift")
+        if dest_xy_world is not None and not self.is_terminal():
+            dest_obs = self.oracle.world_to_obs(np.array([dest_xy_world[0], dest_xy_world[1], c[2]]), obs_height_m=self._obs_height_m())
+            wx, wy = _clamp_walk_step(float(dest_obs[0]) - stand_dist, float(dest_obs[1]), max_step=0.65)
+            self.execute(
+                {
+                    "walk": {"target": [round(wx, 3), round(wy, 3)], "turn_deg": 0},
+                    "hands": {"left": {"follow": "root"}, "right": {"follow": "root"}},
+                },
+                stage_id=f"{stage_id}:carry",
+            )
+        return {"ok": bool(res.get("moved")), "result": res}

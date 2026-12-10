@@ -56,6 +56,10 @@ def start_simulator(directory: Path, target: str, timeout: float):
         if not options.get("task"):
             raise WbcError(ErrorCode.INVALID_REQUEST, "sim://locomanilab requires a task query parameter")
         command += ["--benchmark-task", options["task"]]
+        if options.get("episode"):
+            command += ["--episode", options["episode"]]
+        if options.get("spawn_yaw_deg"):
+            command += ["--spawn-yaw-deg", options["spawn_yaw_deg"]]
         if options.get("ignore_step_budget") in ("1", "true"):
             command.append("--ignore-step-budget")
     directory.mkdir(parents=True)

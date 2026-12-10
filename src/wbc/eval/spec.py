@@ -36,10 +36,21 @@ class TaskSpec:
             "min_visible_px": 40,
             "central_margin": 0.02,
             "min_valid_depth_ratio": 0.25,
+            "min_approach_visible_ratio": 0.80,
+            "last_k_frames": 5,
+            "destination_min_visible_ratio": 0.60,
+            "destination_last_k_frames": 3,
+        }
+    )
+    pacing_policy: dict = field(
+        default_factory=lambda: {
+            "max_active_dead_time_ratio": 0.15,
+            "max_active_stall_s": 2.5,
+            "max_p95_to_median_speed": 8.0,
         }
     )
     robustness: dict = field(default_factory=lambda: {"mass_scale": [0.85, 1.15], "friction_scale": [0.85, 1.15]})
-    schema_version: int = 1
+    schema_version: int = 2
     scene_config: dict | None = None
 
     def to_json(self) -> dict:
@@ -73,6 +84,7 @@ def load_task_spec(path: Path) -> TaskSpec:
         goal=goal,
         contact_policy={**defaults.contact_policy, **(raw.get("contact_policy") or {})},
         visibility_policy={**defaults.visibility_policy, **(raw.get("visibility_policy") or {})},
+        pacing_policy={**defaults.pacing_policy, **(raw.get("pacing_policy") or {})},
         robustness={**defaults.robustness, **(raw.get("robustness") or {})},
         scene_config=raw.get("scene_config"),
     )
@@ -81,16 +93,67 @@ def load_task_spec(path: Path) -> TaskSpec:
 # Public contract enrichments for native LocoManiLab tasks whose raw prompts omit hidden height/hold thresholds.
 LOCOMANILAB_CONTRACTS: dict[str, dict] = {
     "IThorKitchenApproachTableAndLiftApple_scene13": {
-        "lmc": {"L": "L2", "M": "M1", "C": "C2"},
+        "lmc": {"L": "L2", "M": "M2", "C": "C0"},
         "extra_instruction": "Lift the apple at least 30 cm above the table and hold it steady for at least 1.0 s.",
         "min_lift_m": 0.30,
         "hold_s": 1.0,
         "target_hint": "apple",
     },
+    "IThorBedroomApproachDeskAndPutCanInBasket_scene329": {
+        "lmc": {"L": "L2", "M": "M1", "C": "C1"},
+        "extra_instruction": "Walk to the desk, pick up the can, observe the basket, and place the can cleanly inside the basket.",
+        "min_lift_m": 0.05,
+        "hold_s": 0.5,
+        "target_hint": "item",
+        "destination_hint": "receptacle",
+    },
+    "IThorBedroomApproachDeskAndPutCanThenBoxedFoodInBasket_scene329": {
+        "lmc": {"L": "L2", "M": "M1", "C": "C2"},
+        "extra_instruction": "Walk to the desk, place the can into the basket, then place the boxed food into the same basket.",
+        "min_lift_m": 0.05,
+        "hold_s": 0.5,
+        "target_hint": "can",
+        "destination_hint": "basket",
+    },
+    "IThorBedroomApproachDeskAndPutBoxedFoodInBasket_scene329": {
+        "lmc": {"L": "L2", "M": "M1", "C": "C1"},
+        "extra_instruction": "Walk to the desk, pick up the boxed food, observe the basket, and place the boxed food inside the basket.",
+        "min_lift_m": 0.05,
+        "hold_s": 0.5,
+        "target_hint": "item",
+        "destination_hint": "receptacle",
+    },
+    "IThorKitchenOpenDrawer_scene13": {
+        "lmc": {"L": "L1", "M": "M3", "C": "C0"},
+        "extra_instruction": "Pull the drawer open cleanly along its slide axis without losing balance.",
+        "target_hint": "drawer",
+        "is_articulated": True,
+    },
+    "IThorKitchenApproachDrawerAndOpen_scene13": {
+        "lmc": {"L": "L2", "M": "M3", "C": "C0"},
+        "extra_instruction": "Walk to the kitchen drawer and pull it open cleanly along its slide axis.",
+        "target_hint": "drawer",
+        "is_articulated": True,
+    },
+    "IThorKitchenApproachCabinetAndOpen_scene13": {
+        "lmc": {"L": "L2", "M": "M3", "C": "C0"},
+        "extra_instruction": "Walk to the cabinet and swing its door open cleanly along its hinge arc.",
+        "target_hint": "cabinet",
+        "is_articulated": True,
+    },
+    "IThorKitchenPickAppleAndTurnToTrash_scene13": {
+        "lmc": {"L": "L2", "M": "M2", "C": "C2"},
+        "extra_instruction": "Pick up the apple from the table, turn around to face the trash can behind you, and drop the apple inside.",
+        "min_lift_m": 0.05,
+        "hold_s": 0.5,
+        "target_hint": "apple",
+        "destination_hint": "trash_can",
+    },
     "HolodeckOpenDrawer_scene117": {
         "lmc": {"L": "L2", "M": "M3", "C": "C1"},
         "extra_instruction": "Pull the dresser drawer closest to the desk open cleanly without knocking nearby objects.",
         "target_hint": "drawer",
+        "is_articulated": True,
     },
 }
 
@@ -98,7 +161,10 @@ LOCOMANILAB_CONTRACTS: dict[str, dict] = {
 def from_scene_spec(scene_spec: dict) -> TaskSpec:
     """Build a canonical TaskSpec from a simulator directory's ``scene_spec.json``."""
     if "canonical_task_spec" in scene_spec:
-        raw = scene_spec["canonical_task_spec"]
+        raw = dict(scene_spec["canonical_task_spec"])
+        defaults = TaskSpec(task_id="", lmc={}, instruction="", objects={}, goal={})
+        raw["visibility_policy"] = {**defaults.visibility_policy, **(raw.get("visibility_policy") or {})}
+        raw["pacing_policy"] = {**defaults.pacing_policy, **(raw.get("pacing_policy") or {})}
         return TaskSpec(**raw)
     kind = scene_spec.get("kind", "unknown")
     base_instruction = (scene_spec.get("task") or {}).get("instruction", "")
@@ -110,15 +176,19 @@ def from_scene_spec(scene_spec: dict) -> TaskSpec:
         instruction = base_instruction
         if contract.get("extra_instruction") and contract["extra_instruction"] not in instruction:
             instruction = f"{instruction.rstrip('.')}. {contract['extra_instruction']}"
+        objs = {"target": contract.get("target_hint", ""), "distractors": []}
+        if contract.get("destination_hint"):
+            objs["destination_hint"] = contract["destination_hint"]
         return TaskSpec(
             task_id=btask,
             lmc=contract.get("lmc", {"L": "L2", "M": "M1", "C": "C2"}),
             instruction=instruction,
-            objects={"target": contract.get("target_hint", ""), "distractors": []},
+            objects=objs,
             goal={
                 "predicate": "native_benchmark",
                 "min_lift_m": contract.get("min_lift_m", 0.05),
                 "hold_s": contract.get("hold_s", 1.0),
+                "is_articulated": bool(contract.get("is_articulated", False)),
             },
         )
 
