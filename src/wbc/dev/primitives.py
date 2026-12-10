@@ -320,15 +320,13 @@ class SemiPrivilegedEnv:
         side = ("left" if c[1] >= 0.0 else "right") if hand == "auto" else hand
         y_sign = 1.0 if side == "left" else -1.0
 
-        # Align target laterally only when outside Revo2's verified arm sweet spot (y in [-0.26, +0.02] for right)
+        # Align target laterally into Revo2's verified arm sweet spot (y near +/-0.14) without walking forward into desks
         low_target = float(c[2]) < 0.72
         desired_x = min(0.34 if low_target else max(0.39, stand_dist), max(0.30, stand_dist))
         max_x = max(0.42, stand_dist + 0.02)
-        desired_y = y_sign * 0.12
+        desired_y = y_sign * 0.14
         need_x = c[0] > max_x or c[0] < 0.23
-        need_y = (side == "right" and (c[1] > 0.02 or c[1] < -0.26)) or (
-            side == "left" and (c[1] < -0.02 or c[1] > 0.26)
-        )
+        need_y = abs(c[1] - desired_y) > 0.06
         if need_x or need_y:
             dx = float(c[0] - desired_x) if need_x else 0.0
             dy = float(c[1] - desired_y) if need_y else 0.0
@@ -339,11 +337,25 @@ class SemiPrivilegedEnv:
                 c = np.asarray(geom["center_obs"], dtype=float)
 
         def _build_grasp_req(cur_c: np.ndarray, cur_half: np.ndarray, extra_lean: int = 0, force_height: float | None = None):
-            if palm == "angled":
-                # Unified verified 40-deg Revo2 scoop orientation (27/27 locked across tabletop items!)
+            is_tall = float(cur_half[2]) >= 0.045
+            if palm == "angled" and is_tall:
+                # Tall cylinders/boxes (soda cans, boxed food): vertical inward side-wrap;
+                # subtract Revo2 palm-site thickness (~1.4 cm) so palm flesh seats flush against barrel wall!
+                orient: dict[str, Any] = {"normal": [0.0, round(float(-y_sign), 4), 0.0], "fingers": [1.0, 0.0, 0.0]}
+                palm_y_off = y_sign * float(np.clip(float(cur_half[1]) - 0.014, 0.016, 0.028))
+                g_pt = np.array(
+                    [
+                        float(cur_c[0] + min(grasp_x_offset, -0.015)),
+                        float(cur_c[1] + palm_y_off),
+                        float(cur_c[2] - 0.005 + grasp_z_offset),
+                    ],
+                    dtype=float,
+                )
+            elif palm == "angled":
+                # Compact tabletop objects (apples, small items): verified 27/27 40-deg Revo2 scoop orientation
                 normal_vec = np.array([0.0, -y_sign * 0.766, -0.643], dtype=float)
                 pocket_d = float(np.clip(float(cur_half[1]) * 0.65, 0.016, 0.026))
-                orient: dict[str, Any] = {"normal": [round(float(v), 4) for v in normal_vec], "fingers": [1.0, 0.0, 0.0]}
+                orient = {"normal": [round(float(v), 4) for v in normal_vec], "fingers": [1.0, 0.0, 0.0]}
                 g_pt = np.array(
                     [
                         float(cur_c[0] + grasp_x_offset),
@@ -363,10 +375,10 @@ class SemiPrivilegedEnv:
                     ],
                     dtype=float,
                 )
-            if side == "right" and g_pt[1] > 0.02:
-                g_pt[1] = 0.02
-            elif side == "left" and g_pt[1] < -0.02:
-                g_pt[1] = -0.02
+            if side == "right" and g_pt[1] > -0.05:
+                g_pt[1] = -0.05
+            elif side == "left" and g_pt[1] < 0.05:
+                g_pt[1] = 0.05
 
             cur_h = float(self._obs_height_m() or 0.75)
             sh_est = np.array([0.0, y_sign * 0.16, cur_h + 0.28], dtype=float)
@@ -381,22 +393,23 @@ class SemiPrivilegedEnv:
                 l_deg = 0
 
             t_h = force_height
-            if t_h is None and sh_dist > 0.50:
-                t_h = round(float(np.clip(g_pt[2] - 0.04, 0.56, 0.68)), 3)
+            if t_h is None and (g_pt[2] < 0.62 or sh_dist > 0.505):
+                t_h = round(float(np.clip(g_pt[2] - 0.02, 0.58, 0.68)), 3)
 
             s_palm = self._palm_obs(side)
-            clear_z = min(1.13, max(float(g_pt[2]) + 0.12, float(s_palm[2]) + 0.12))
+            # Always clear tabletop/desk edges vertically before extending forward!
+            clear_z = min(1.13, max(float(g_pt[2]) + 0.14, float(s_palm[2]) + 0.14))
             clear_pt = np.array([0.26, float(y_sign * 0.22), float(clear_z)], dtype=float)
             pre_pt = np.array(
                 [
-                    float(max(0.22, g_pt[0] - pre_offset_xy)),
+                    float(max(0.20, g_pt[0] - (0.06 if is_tall else pre_offset_xy))),
                     float(g_pt[1] + y_sign * 0.03),
-                    float(min(1.14, g_pt[2] + pre_offset_z)),
+                    float(min(1.14, g_pt[2] + (0.05 if is_tall else pre_offset_z))),
                 ],
                 dtype=float,
             )
             raw_wps = []
-            if float(s_palm[2]) < float(g_pt[2]) - 0.08:
+            if float(s_palm[2]) < float(g_pt[2]) + 0.06:
                 raw_wps.append({"position": clear_pt.tolist(), "orientation": orient})
             raw_wps.append({"position": pre_pt.tolist(), "orientation": orient})
             raw_wps.append({"position": g_pt.tolist(), "orientation": orient})
@@ -583,10 +596,10 @@ class SemiPrivilegedEnv:
         h_obs = np.asarray(art["handle_obs"], dtype=float)
         side = ("left" if h_obs[1] >= 0.0 else "right") if hand == "auto" else hand
         y_sign = 1.0 if side == "left" else -1.0
-        # Align into handle sweet spot (x in [0.34, 0.44], y near +/-0.10) so jittered spawns hook behind the bar cleanly
-        if abs(h_obs[1] - y_sign * 0.10) > 0.08 or h_obs[0] > 0.44 or h_obs[0] < 0.34:
-            dx = float(h_obs[0] - 0.37) if (h_obs[0] > 0.44 or h_obs[0] < 0.34) else 0.0
-            dy = float(h_obs[1] - y_sign * 0.10) if abs(h_obs[1] - y_sign * 0.10) > 0.08 else 0.0
+        # Align into handle sweet spot only when genuinely outside reach (avoids wasting 2 s on tiny adjustments)
+        if abs(h_obs[1] - y_sign * 0.10) > 0.12 or h_obs[0] > 0.48 or h_obs[0] < 0.28:
+            dx = float(h_obs[0] - 0.37) if (h_obs[0] > 0.48 or h_obs[0] < 0.28) else 0.0
+            dy = float(h_obs[1] - y_sign * 0.10) if abs(h_obs[1] - y_sign * 0.10) > 0.12 else 0.0
             dx, dy = _clamp_walk_step(dx, dy, max_step=0.28)
             if math.hypot(dx, dy) > 0.03:
                 self.execute({"walk": {"target": [round(dx, 3), round(dy, 3)], "turn_deg": 0}}, stage_id=f"{stage_id}:align_handle")
@@ -598,10 +611,20 @@ class SemiPrivilegedEnv:
         if p_norm > 1e-6:
             pull_obs /= p_norm
 
-        # 1) Hook onto handle bar cleanly from above-front so curled fingers wrap behind the bar!
+        # 1) Hook onto handle bar cleanly for pull, or align closed fist behind handle face for push
+        lo, hi = art["range"]
+        target_q = lo + target_fraction * (hi - lo)
+        delta_q = target_q - art["qpos"]
+        is_slide_push = art["type"] == "slide" and delta_q < 0
+
         orient_h = {"palm": "down"} if art["type"] == "slide" else {"palm": "inward"}
-        pre = np.array([float(h_obs[0] - 0.07), float(h_obs[1]), float(h_obs[2] + 0.07)], dtype=float)
-        grasp = np.array([float(h_obs[0] - 0.025), float(h_obs[1]), float(h_obs[2] + 0.012)], dtype=float)
+        if is_slide_push:
+            # Close fingers cleanly BEFORE pushing forward into drawer front/handle so fingers never snag
+            pre = np.array([float(max(0.18, h_obs[0] - 0.08)), float(h_obs[1]), float(h_obs[2] + 0.01)], dtype=float)
+            grasp = np.array([float(max(0.20, h_obs[0] - 0.03)), float(h_obs[1]), float(h_obs[2] + 0.005)], dtype=float)
+        else:
+            pre = np.array([float(h_obs[0] - 0.07), float(h_obs[1]), float(h_obs[2] + 0.07)], dtype=float)
+            grasp = np.array([float(h_obs[0] - 0.025), float(h_obs[1]), float(h_obs[2] + 0.012)], dtype=float)
         if side == "right" and grasp[1] > -0.07:
             grasp[1] = pre[1] = -0.07
         elif side == "left" and grasp[1] < 0.07:
@@ -617,27 +640,51 @@ class SemiPrivilegedEnv:
             ref_speed_m_s=0.22,
         )
         req: dict[str, Any] = {"hands": {side: {"waypoints": wps_grasp, "grip": "power"}}}
+        leaned_for_handle = False
+        if grasp[0] > 0.39:
+            req["torso"] = {"pitch_deg": 15, "yaw_deg": 0}
+            req["body_duration_s"] = 1.0
+            leaned_for_handle = True
         if grasp[2] < 0.65:
             req["height"] = round(float(np.clip(grasp[2] - 0.05, 0.54, 0.72)), 3)
             req["body_duration_s"] = 1.2
         self.execute(req, stage_id=f"{stage_id}:grasp_handle")
 
         # 2) Compute compliant pull/push trajectory along exact slide axis or hinge arc
-        lo, hi = art["range"]
-        target_q = lo + target_fraction * (hi - lo)
-        delta_q = target_q - art["qpos"]
         if art["type"] == "slide" and delta_q > 0 and pull_obs[0] < -0.5:
-            # Whole-body linear stepback while holding the hooked handle keeps palm level at handle height
-            # without arm-retraction slip, smoothly opening the drawer past target_fraction and holding 1.1 s.
-            step_back = float(np.clip(abs(delta_q) + 0.06, 0.14, 0.24))
-            res = self.execute(
-                {
-                    "walk": {"target": [round(-step_back, 3), 0.0], "turn_deg": 0},
-                    "hands": {side: {"follow": "root"}},
-                    "wait_s": 1.1,
-                },
-                stage_id=f"{stage_id}:pull",
-            )
+            if leaned_for_handle:
+                # Straightening torso + pulling palm back in place pulls drawer 20+ cm with zero walk/IK conflict!
+                p_cur = self._palm_obs(side)
+                pull_end = np.array([max(0.20, float(p_cur[0] - (abs(delta_q) + 0.05))), float(p_cur[1]), float(p_cur[2])], dtype=float)
+                wps_pull = retime_waypoints(p_cur, [{"position": pull_end.tolist(), "orientation": orient_h}], ref_speed_m_s=0.16, min_dur_s=0.9)
+                res = self.execute(
+                    {"hands": {side: {"waypoints": wps_pull}}, "torso": {"pitch_deg": 0, "yaw_deg": 0}, "body_duration_s": 1.0, "wait_s": 1.1},
+                    stage_id=f"{stage_id}:pull",
+                )
+            else:
+                # Whole-body linear stepback while holding the hooked handle keeps palm level at handle height
+                # without arm-retraction slip, smoothly opening the drawer past target_fraction and holding 1.1 s.
+                step_back = float(np.clip(abs(delta_q) + 0.06, 0.14, 0.24))
+                res = self.execute(
+                    {
+                        "walk": {"target": [round(-step_back, 3), 0.0], "turn_deg": 0},
+                        "hands": {side: {"follow": "root"}},
+                        "wait_s": 1.1,
+                    },
+                    stage_id=f"{stage_id}:pull",
+                )
+            art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+        elif is_slide_push:
+            p_cur = self._palm_obs(side)
+            total_disp = float(np.clip(abs(delta_q) + 0.05, 0.14, 0.26))
+            push_end = p_cur + (-pull_obs) * total_disp
+            push_end[0] = min(0.49, float(push_end[0]))
+            wps_push = retime_waypoints(p_cur, [{"position": push_end.tolist(), "orientation": orient_h}], ref_speed_m_s=0.18, min_dur_s=0.8)
+            push_req: dict[str, Any] = {"hands": {side: {"waypoints": wps_push}}, "wait_s": 1.1}
+            if push_end[0] > 0.39:
+                push_req["torso"] = {"pitch_deg": 15, "yaw_deg": 0}
+                push_req["body_duration_s"] = 1.0
+            res = self.execute(push_req, stage_id=f"{stage_id}:push")
             art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
         else:
             pull_wps = []
@@ -664,8 +711,13 @@ class SemiPrivilegedEnv:
             wps_pull = retime_waypoints(self._palm_obs(side), pull_wps, ref_speed_m_s=0.16, min_dur_s=0.50)
             res = self.execute({"hands": {side: {"waypoints": wps_pull}}, "wait_s": 1.1}, stage_id=f"{stage_id}:pull")
             art_after = self.oracle.query_articulated(role_or_joint, obs_height_m=self._obs_height_m())
+        ok_art = (
+            art_after["open_fraction"] <= max(0.15, target_fraction + 0.12)
+            if delta_q < 0
+            else art_after["open_fraction"] >= target_fraction * 0.80
+        )
         return {
-            "ok": bool(art_after["open_fraction"] >= target_fraction * 0.80),
+            "ok": bool(ok_art),
             "open_fraction": art_after["open_fraction"],
             "qpos": art_after["qpos"],
             "result": res,

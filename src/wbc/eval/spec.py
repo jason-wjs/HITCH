@@ -135,6 +135,24 @@ LOCOMANILAB_CONTRACTS: dict[str, dict] = {
         "target_hint": "drawer",
         "is_articulated": True,
     },
+    "IThorKitchenCloseDrawer_scene13": {
+        "lmc": {"L": "L1", "M": "M3", "C": "C0"},
+        "extra_instruction": "Push the open kitchen drawer cleanly shut along its slide axis and hold steady.",
+        "target_hint": "drawer",
+        "is_articulated": True,
+    },
+    "IThorKitchenApproachDrawerAndClose_scene13": {
+        "lmc": {"L": "L2", "M": "M3", "C": "C0"},
+        "extra_instruction": "Walk to the open kitchen drawer and push it cleanly shut along its slide axis.",
+        "target_hint": "drawer",
+        "is_articulated": True,
+    },
+    "IThorBedroomCloseDrawer_scene329": {
+        "lmc": {"L": "L1", "M": "M3", "C": "C0"},
+        "extra_instruction": "Push the open bedside drawer cleanly shut along its slide axis and hold steady.",
+        "target_hint": "drawer",
+        "is_articulated": True,
+    },
     "IThorKitchenApproachCabinetAndOpen_scene13": {
         "lmc": {"L": "L2", "M": "M3", "C": "C0"},
         "extra_instruction": "Walk to the cabinet and swing its door open cleanly along its hinge arc.",

@@ -221,7 +221,7 @@ PRIMITIVES_API_DOC = """Available SemiPrivilegedEnv API (`env`) and SceneOracle 
 - `env.place_on_or_in(hand, dest_role, clearance_z=0.14, drop_z_offset=0.05, stand_dist=0.46, release_preset="open")`
   (Automatically turns/walks to observe `dest_role` first to satisfy pre-place `V_vis`, lowers, releases, and retreats!)
 - `env.articulate_joint(role_or_joint=None, target_fraction=0.95, hand="auto"|"left"|"right", pull_steps=3, stand_dist=0.46)`
-  (For slide drawers, hooks the handle bar and performs a whole-body linear stepback + 1.1 s hold; use `target_fraction=0.95` to clear 0.80 thresholds with margin.)
+  (For opening slide drawers use `target_fraction=0.95` to clear 0.80 thresholds with margin; for closing slide drawers use `target_fraction=0.0` — the primitive automatically hooks for pulls and pushes cleanly with a closed fist for closes.)
 - `env.bimanual_carry(role, dest_xy_world=None, lift_delta_z=0.22, hold_s=1.2, stand_dist=0.54)`
 - `env.turn_in_place(yaw_deg)` / `env.home_hands(open_fingers=False)` / `env.execute(request, stage_id=...)` / `env.finish(success, summary)`
 - `retime_waypoints(start_xyz, waypoints, ref_speed_m_s=0.22)` from `wbc.dev.primitives`
