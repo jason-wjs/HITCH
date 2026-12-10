@@ -18,6 +18,7 @@ import random
 from pathlib import Path
 
 from wbc.coding.mcp_server import tool_list, vlm_image
+from wbc.eval.verifier import inspect_provenance
 
 
 def fast_rua_tool_schemas() -> list[dict]:
@@ -162,28 +163,25 @@ def _episode_to_turns(
     """Convert one episode directory (``episode.json`` + ``robot.jsonl``) into Fast-RUA non-thinking decision rows."""
     ep_dir = Path(ep_dir)
     ep_meta = json.loads((ep_dir / "episode.json").read_text())
-    perception_mode = ep_meta.get("perception_mode")
-    tool_surface = ep_meta.get("tool_surface")
-    execution_mode = ep_meta.get("execution_mode") or ep_meta.get("actor_type")
-    if (
-        tool_surface in ("privileged_teacher", "cap_internal")
-        or execution_mode in ("robot_dev_teacher", "semi_privileged_teacher")
-        or perception_mode == "privileged_teacher"
-    ):
+    prov = inspect_provenance(ep_dir, ep_meta)
+    perception_mode = prov["perception_mode"]
+    if prov["has_privileged"]:
         raise PrivilegedEpisodeError(
             f"refusing to export privileged episode {ep_dir} into Track 2 Fast-RUA "
-            f"(execution_mode={execution_mode!r}, tool_surface={tool_surface!r}, perception_mode={perception_mode!r})"
+            f"(execution_mode={prov['execution_mode']!r}, tool_surfaces={prov['tool_surfaces']!r}, "
+            f"perception_mode={prov['perception_mode']!r})"
         )
-    if perception_mode != "visual_only":
-        raise ValueError(f"refusing to export episode {ep_dir} without explicit perception_mode='visual_only' (got {perception_mode!r})")
+    if not prov["all_turns_public_mcp"]:
+        raise ValueError(
+            f"refusing to export episode {ep_dir} without strict visual_only + public_mcp provenance "
+            f"(perception_mode={prov['perception_mode']!r}, tool_surfaces={prov['tool_surfaces']!r}, "
+            f"request_count={prov['request_count']})"
+        )
 
     robot_log = ep_dir / "robot.jsonl"
     if not robot_log.is_file():
         return [], ep_meta
     raw_events = [json.loads(line) for line in robot_log.read_text().splitlines() if line.strip()]
-    for ev in raw_events:
-        if ev.get("tool_surface") in ("privileged_teacher", "cap_internal"):
-            raise PrivilegedEpisodeError(f"episode {ep_dir} contains non-public turn tool_surface={ev.get('tool_surface')!r}")
     events = _pair_robot_events(raw_events)
     if not events:
         return [], ep_meta

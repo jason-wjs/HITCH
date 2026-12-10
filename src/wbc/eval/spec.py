@@ -114,6 +114,7 @@ LOCOMANILAB_CONTRACTS: dict[str, dict] = {
         "hold_s": 0.5,
         "target_hint": "can",
         "destination_hint": "basket",
+        "ordered_targets": [("can", "basket"), ("boxed_food", "basket")],
     },
     "IThorBedroomApproachDeskAndPutBoxedFoodInBasket_scene329": {
         "lmc": {"L": "L2", "M": "M1", "C": "C1"},
@@ -197,6 +198,8 @@ def from_scene_spec(scene_spec: dict) -> TaskSpec:
         objs = {"target": contract.get("target_hint", ""), "distractors": []}
         if contract.get("destination_hint"):
             objs["destination_hint"] = contract["destination_hint"]
+        if contract.get("ordered_targets"):
+            objs["ordered_targets"] = [list(p) for p in contract["ordered_targets"]]
         return TaskSpec(
             task_id=btask,
             lmc=contract.get("lmc", {"L": "L2", "M": "M1", "C": "C2"}),

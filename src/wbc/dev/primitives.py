@@ -150,7 +150,7 @@ class SemiPrivilegedEnv:
         rem = ((yaw_deg + 180.0) % 360.0) - 180.0
         res: dict = {"moved": False}
         while abs(rem) > 6.0 and not self.is_terminal():
-            step = max(-90, min(90, int(round(rem))))
+            step = max(-45, min(45, int(round(rem))))
             req: dict[str, Any] = {
                 "walk": {"target": [0.0, 0.0], "turn_deg": step},
                 "torso": {"pitch_deg": 0, "yaw_deg": 0},
@@ -226,10 +226,10 @@ class SemiPrivilegedEnv:
                     self.execute(req, stage_id=stage)
                 return {"ok": True, "visibility": self.oracle.query_visibility(role), "geometry": info, "steps": step_i}
 
-            # If target is behind or far off-axis (> 50 deg), turn cleanly toward it (<=110 deg keeps yaw gyro < 150 deg/s)
-            if abs(bearing) > 50.0:
+            # If target is behind or far off-axis (> 40 deg), turn cleanly in <=45 deg chunks to keep yaw gyro < 150 deg/s
+            if abs(bearing) > 40.0:
                 trig = "target_out_of_fov" if not vis["visible"] else None
-                turn_step = max(-110, min(110, int(round(bearing))))
+                turn_step = max(-45, min(45, int(round(bearing))))
                 req = {
                     "walk": {"target": [0.0, 0.0], "turn_deg": turn_step},
                     "torso": {"pitch_deg": 0, "yaw_deg": 0},
@@ -258,7 +258,7 @@ class SemiPrivilegedEnv:
                 if math.hypot(rem_x, rem_y) > 0.18
                 else bearing
             )
-            turn_deg = max(-60, min(60, int(round(end_bearing))))
+            turn_deg = max(-38, min(38, int(round(end_bearing))))
             req = {
                 "walk": {"target": [round(wx, 3), round(wy, 3)], "turn_deg": turn_deg},
                 "torso": {"pitch_deg": 0, "yaw_deg": 0},
@@ -851,40 +851,65 @@ class SemiPrivilegedEnv:
         l_lift = [float(c[0] - 0.04), float(c[1] + squeeze_y), float(c[2] + lift_delta_z)]
         r_lift = [float(c[0] - 0.04), float(c[1] - squeeze_y), float(c[2] + lift_delta_z)]
 
-        l_wps = retime_waypoints(
+        l_acq = retime_waypoints(
             self._palm_obs("left"),
             [
                 {"position": l_pre, "orientation": {"palm": "inward"}},
                 {"position": l_grip, "orientation": {"palm": "inward"}},
-                {"position": l_lift, "orientation": {"palm": "inward"}},
             ],
             ref_speed_m_s=0.18,
         )
-        r_wps = retime_waypoints(
+        r_acq = retime_waypoints(
             self._palm_obs("right"),
             [
                 {"position": r_pre, "orientation": {"palm": "inward"}},
                 {"position": r_grip, "orientation": {"palm": "inward"}},
-                {"position": r_lift, "orientation": {"palm": "inward"}},
             ],
             ref_speed_m_s=0.18,
         )
-        req: dict[str, Any] = {
-            "hands": {"left": {"waypoints": l_wps, "grip": "power"}, "right": {"waypoints": r_wps, "grip": "power"}},
-            "wait_s": round(float(hold_s), 2),
-        }
+        has_fingers = bool(getattr(self.oracle.hand, "grips", ()))
+        l_cmd: dict[str, Any] = {"waypoints": l_acq}
+        r_cmd: dict[str, Any] = {"waypoints": r_acq}
+        if has_fingers:
+            l_cmd["grip"] = "power"
+            r_cmd["grip"] = "power"
+        acq_req: dict[str, Any] = {"hands": {"left": l_cmd, "right": r_cmd}}
         if c[2] < 0.65:
-            req["height"] = round(float(np.clip(c[2] - 0.02, 0.50, 0.72)), 3)
-            req["body_duration_s"] = 1.4
-        res = self.execute(req, stage_id=f"{stage_id}:lift")
-        if dest_xy_world is not None and not self.is_terminal():
+            acq_req["height"] = round(float(np.clip(c[2] - 0.02, 0.50, 0.72)), 3)
+            acq_req["body_duration_s"] = 1.4
+        acq_res = self.execute(acq_req, stage_id=f"{stage_id}:acquire")
+        if not acq_res.get("moved") or self.is_terminal():
+            return {"ok": False, "result": acq_res}
+
+        l_lift_wps = retime_waypoints(
+            self._palm_obs("left"),
+            [{"position": l_lift, "orientation": {"palm": "inward"}}],
+            ref_speed_m_s=0.18,
+        )
+        r_lift_wps = retime_waypoints(
+            self._palm_obs("right"),
+            [{"position": r_lift, "orientation": {"palm": "inward"}}],
+            ref_speed_m_s=0.18,
+        )
+        lift_res = self.execute(
+            {
+                "hands": {"left": {"waypoints": l_lift_wps}, "right": {"waypoints": r_lift_wps}},
+                "wait_s": round(float(hold_s), 2),
+            },
+            stage_id=f"{stage_id}:lift",
+        )
+        ok = bool(lift_res.get("moved"))
+        last_res = lift_res
+        if ok and dest_xy_world is not None and not self.is_terminal():
             dest_obs = self.oracle.world_to_obs(np.array([dest_xy_world[0], dest_xy_world[1], c[2]]), obs_height_m=self._obs_height_m())
             wx, wy = _clamp_walk_step(float(dest_obs[0]) - stand_dist, float(dest_obs[1]), max_step=0.65)
-            self.execute(
+            carry_res = self.execute(
                 {
                     "walk": {"target": [round(wx, 3), round(wy, 3)], "turn_deg": 0},
                     "hands": {"left": {"follow": "root"}, "right": {"follow": "root"}},
                 },
                 stage_id=f"{stage_id}:carry",
             )
-        return {"ok": bool(res.get("moved")), "result": res}
+            ok = bool(carry_res.get("moved"))
+            last_res = carry_res
+        return {"ok": ok, "result": last_res}

@@ -206,6 +206,41 @@ def _geom_half_extents(model: mujoco.MjModel, gid: int) -> np.ndarray:
     return raw
 
 
+def resolve_target_geoms(
+    model: mujoco.MjModel,
+    target_gid: int,
+    scene_targets: dict | None = None,
+    role: str = "",
+    *,
+    collision_only: bool = False,
+) -> list[int]:
+    """Return all semantic geoms for ``target_gid``/``role`` without matching unrelated ``worldbody`` geoms."""
+    gids: set[int] = {int(target_gid)}
+    if scene_targets:
+        objs = scene_targets.get("objects") or {}
+        if role and role in objs:
+            for gname in objs[role].get("geoms") or []:
+                g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+                if g >= 0:
+                    gids.add(int(g))
+        art = scene_targets.get("articulated")
+        if isinstance(art, dict) and (not role or role in (art.get("joint"), art.get("body")) or role.lower() in (art.get("category") or "").lower()):
+            for gname in art.get("geoms") or []:
+                g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+                if g >= 0:
+                    gids.add(int(g))
+    target_bid = int(model.geom_bodyid[target_gid])
+    if target_bid > 0:
+        sub = _subtree_bodies(model, target_bid)
+        for g in range(model.ngeom):
+            if int(model.geom_bodyid[g]) in sub:
+                gids.add(int(g))
+    if collision_only:
+        coll = sorted(g for g in gids if model.geom_contype[g] or model.geom_conaffinity[g])
+        return coll if coll else [int(target_gid)]
+    return sorted(gids)
+
+
 def _evaluate_visibility_stage(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -215,12 +250,13 @@ def _evaluate_visibility_stage(
     camera_profile: str | None,
     policy: dict,
     *,
+    target_geom_set: set[int] | None = None,
     min_ratio_key: str = "min_approach_visible_ratio",
     default_min_ratio: float = 0.80,
     last_k_key: str = "last_k_frames",
     default_last_k: int = 5,
 ) -> dict:
-    """Staged continuous V_vis: require sustained unoccluded visibility and last-k continuity."""
+    """Staged continuous V_vis: require sustained unoccluded visibility and strict last-k continuity."""
     torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
     if torso_id < 0:
         torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "robot0_torso_link")
@@ -233,7 +269,11 @@ def _evaluate_visibility_stage(
     last_k = max(1, int(policy.get(last_k_key, default_last_k)))
 
     half = _geom_half_extents(model, target_gid)
-    target_bid = int(model.geom_bodyid[target_gid])
+    valid_target_gids = (
+        set(target_geom_set)
+        if target_geom_set is not None
+        else set(resolve_target_geoms(model, target_gid))
+    )
     corners_local = np.array(
         [[sx * half[0], sy * half[1], sz * half[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
         + [
@@ -293,8 +333,7 @@ def _evaluate_visibility_stage(
             direction = vec / dist
             hit_dist = mujoco.mj_ray(model, data, cam_origin, direction, None, 1, body_exclude, geom_hit)
             hit_g = int(geom_hit[0])
-            hit_same_body = hit_g >= 0 and int(model.geom_bodyid[hit_g]) == target_bid
-            if hit_g == target_gid or hit_same_body or (hit_dist < 0) or (hit_dist >= dist - 0.025):
+            if (hit_g in valid_target_gids) or (hit_dist < 0) or (hit_dist >= dist - 0.025):
                 unoccluded[pi] = True
 
         n_in = int(np.sum(in_frame))
@@ -326,8 +365,8 @@ def _evaluate_visibility_stage(
 
     total = max(1, len(frame_flags))
     vis_ratio = sum(1 for f in frame_flags if f) / total
-    k_eff = min(last_k, len(frame_flags))
-    last_k_visible = bool(k_eff > 0 and all(frame_flags[-k_eff:]))
+    has_enough_tail = len(frame_flags) >= last_k
+    last_k_visible = bool(has_enough_tail and all(frame_flags[-last_k:]))
     passed = bool(
         best_px >= min_px
         and best_depth_ratio >= min_dr
@@ -344,7 +383,7 @@ def _evaluate_visibility_stage(
         "unoccluded_ratio": round(float(best_unoccluded_ratio), 3),
         "visible_frame_ratio": round(float(vis_ratio), 3),
         "last_k_visible": last_k_visible,
-        "last_k_checked": int(k_eff),
+        "last_k_checked": int(min(last_k, len(frame_flags))),
         "samples_checked": int(len(frame_flags)),
         "in_fov_frames": int(in_fov_frames),
         "best_frame": best_frame,
@@ -387,7 +426,7 @@ def _evaluate_pacing(
     combined = np.maximum(j_speed, r_speed * 2.0)
     moving = (j_speed > 0.03) | (r_speed > 0.012)
     moving_idx = np.where(moving)[0]
-    if len(moving_idx) < 3:
+    if len(moving_idx) < 2:
         return {
             "passed": True,
             "active_dead_time_ratio": 0.0,
@@ -423,7 +462,7 @@ def _evaluate_pacing(
     p95_speed = float(np.percentile(active_speeds, 95))
     ratio = p95_speed / med_speed
 
-    is_scripted = execution_mode in ("robot_dev_teacher", "cap", "visual_cap", "hybrid")
+    is_scripted = execution_mode in ("robot_dev_teacher", "cap", "cap_visual", "visual_cap", "hybrid")
     max_dead = float(policy.get("max_active_dead_time_ratio", 0.15)) if is_scripted else 1.0
     max_stall = float(policy.get("max_active_stall_s", 2.5)) if is_scripted else 60.0
     max_ratio = float(policy.get("max_p95_to_median_speed", 8.0))
@@ -442,19 +481,25 @@ def _evaluate_pacing(
     }
 
 
-def _inspect_provenance(episode_dir: Path | None, ep_meta: dict) -> dict:
-    """Inspect 4-field provenance (fail-closed for Track 2 RUA SFT isolation)."""
+def inspect_provenance(episode_dir: Path | None, ep_meta: dict) -> dict:
+    """Inspect 4-field provenance using a strict allowlist (fail-closed for Track 2 RUA SFT/DPO)."""
     perception_mode = ep_meta.get("perception_mode")
     execution_mode = str(ep_meta.get("execution_mode") or ep_meta.get("actor_type") or "unknown")
+    ep_surface = ep_meta.get("tool_surface")
     surfaces: set[str] = set()
     actors: set[str] = set()
-    if ep_meta.get("tool_surface"):
-        surfaces.add(str(ep_meta["tool_surface"]))
+    if ep_surface:
+        surfaces.add(str(ep_surface))
     if ep_meta.get("turn_actor"):
         actors.add(str(ep_meta["turn_actor"]))
+
+    request_count = 0
+    all_requests_public = True
+    has_robot_log = False
     if episode_dir is not None:
         rlog = Path(episode_dir) / "robot.jsonl"
         if rlog.is_file():
+            has_robot_log = True
             for line in rlog.read_text().splitlines():
                 if not line.strip():
                     continue
@@ -462,25 +507,45 @@ def _inspect_provenance(episode_dir: Path | None, ep_meta: dict) -> dict:
                     row = json.loads(line)
                 except Exception:
                     continue
-                if row.get("tool_surface"):
-                    surfaces.add(str(row["tool_surface"]))
+                rsurf = row.get("tool_surface")
+                if rsurf:
+                    surfaces.add(str(rsurf))
                 if row.get("turn_actor"):
                     actors.add(str(row["turn_actor"]))
-    forbidden = {"privileged_teacher", "cap_internal"}
+                if row.get("event") == "request" or ("op" in row and "event" not in row):
+                    request_count += 1
+                    if rsurf != "public_mcp":
+                        all_requests_public = False
+
+    forbidden_surfaces = {"privileged_teacher", "cap_internal"}
+    forbidden_execs = {"robot_dev_teacher", "semi_privileged_teacher", "cap", "cap_visual", "visual_cap"}
     has_privileged = bool(
-        (surfaces & forbidden)
-        or execution_mode in ("robot_dev_teacher", "semi_privileged_teacher")
+        (surfaces & forbidden_surfaces)
+        or execution_mode in forbidden_execs
         or perception_mode == "privileged_teacher"
     )
-    all_turns_public_mcp = bool((not has_privileged) and perception_mode == "visual_only")
+    # Strict allowlist: episode metadata MUST declare public_mcp + visual_only, and robot.jsonl MUST exist
+    # with >=1 decision row where EVERY decision row explicitly declares tool_surface == "public_mcp".
+    requests_ok = (has_robot_log and request_count > 0 and all_requests_public) if episode_dir is not None else True
+    all_turns_public_mcp = bool(
+        (not has_privileged)
+        and perception_mode == "visual_only"
+        and ep_surface == "public_mcp"
+        and requests_ok
+        and (not surfaces or surfaces == {"public_mcp"})
+    )
     return {
         "execution_mode": execution_mode,
         "perception_mode": perception_mode,
-        "tool_surfaces": sorted(surfaces) if surfaces else (["public_mcp"] if all_turns_public_mcp else []),
+        "tool_surfaces": sorted(surfaces),
         "turn_actors": sorted(actors),
+        "request_count": request_count,
         "has_privileged": has_privileged,
         "all_turns_public_mcp": all_turns_public_mcp,
     }
+
+
+_inspect_provenance = inspect_provenance
 
 
 def _evaluate_robustness(
@@ -667,16 +732,9 @@ def verify(
     contact_stride = max(1, n // 400)  # dense enough (<=0.1s) while keeping verification <0.3s
     target_contact_gids: list[int] = []
     if target_gid is not None:
-        t_bid = int(model.geom_bodyid[target_gid])
-        rel_bodies = {t_bid}
-        for cb in range(model.nbody):
-            if int(model.body_parentid[cb]) == t_bid:
-                rel_bodies.add(cb)
-        target_contact_gids = [target_gid]
-        for g in range(model.ngeom):
-            if g != target_gid and int(model.geom_bodyid[g]) in rel_bodies and (model.geom_contype[g] or model.geom_conaffinity[g]):
-                target_contact_gids.append(g)
-        target_contact_gids = target_contact_gids[:8]
+        target_contact_gids = resolve_target_geoms(
+            model, target_gid, scene_targets, target_name, collision_only=True
+        )
 
     for i in range(n):
         data.qpos[:] = qpos_log[i]
@@ -700,8 +758,21 @@ def verify(
                 if shift > distractor_max_shift[dname]:
                     distractor_max_shift[dname] = shift
 
-    # Forward-fill effector_dist for frames between strides
-    if target_gid is not None and contact_stride > 1:
+    # Refine first-contact boundary at full resolution (stride=1) before forward-filling
+    if target_gid is not None and contact_stride > 1 and all_allowed:
+        cp_dist = float(spec.contact_policy.get("contact_dist_m", 0.02))
+        sampled_hits = np.where(np.isfinite(effector_dist) & (effector_dist <= cp_dist))[0]
+        if len(sampled_hits) > 0:
+            first_hit = int(sampled_hits[0])
+            for fi in range(max(0, first_hit - contact_stride), first_hit):
+                if not np.isfinite(effector_dist[fi]):
+                    data.qpos[:] = qpos_log[fi]
+                    mujoco.mj_kinematics(model, data)
+                    effector_dist[fi] = min(
+                        mujoco.mj_geomDistance(model, data, tg, gid, 0.25, None)
+                        for tg in target_contact_gids
+                        for gid in all_allowed
+                    )
         last_val = effector_dist[0]
         for i in range(n):
             if np.isfinite(effector_dist[i]):
@@ -838,6 +909,7 @@ def verify(
 
     # V_vis: Staged Continuous Visual Observability & Camera Alignment Gate (fail-closed)
     is_articulated_task = bool(goal.get("is_articulated", False)) or pred == "articulated_open"
+    requires_place_vis = bool(pred in ("placed_in", "placed_on", "box_carry") or dest_hint)
     if target_gid is not None:
         disp_3d = np.linalg.norm(target_pos - target_pos[0], axis=1)
         if is_articulated_task:
@@ -845,59 +917,161 @@ def verify(
         else:
             onset_hits = np.where((target_pos[:, 2] - target_pos[0, 2]) >= 0.015)[0]
         contact_hits = np.where(effector_dist <= contact_dist)[0]
+        initial_contact = bool(len(contact_hits) > 0 and int(contact_hits[0]) == 0)
         onset_candidates = []
         if len(onset_hits):
             onset_candidates.append(int(onset_hits[0]))
-        if len(contact_hits) and int(contact_hits[0]) > 0:
+        if len(contact_hits):
             onset_candidates.append(int(contact_hits[0]))
         onset = min(onset_candidates) if onset_candidates else (n - 1)
 
-        # Pre-grasp / approach window: last 2.5 s strictly leading into manipulation onset (at ~20 Hz + exact last-k pre-contact frames)
-        pre_end = max(0, onset - 1) if onset > 0 else 0
-        win_start = max(0, pre_end - int(2.5 * FPS))
         stride_20hz = max(1, int(round(FPS / 20)))
         last_k = max(1, int(spec.visibility_policy.get("last_k_frames", 5)))
-        tail_frames = list(range(max(win_start, pre_end - last_k + 1), pre_end + 1))
-        pre_samples = sorted(set(list(range(win_start, pre_end + 1, stride_20hz)) + tail_frames))
-        pre_grasp_vis = _evaluate_visibility_stage(
-            model,
-            data,
-            qpos_log,
-            target_gid,
-            pre_samples,
-            cam_id,
-            spec.visibility_policy,
-            min_ratio_key="min_approach_visible_ratio",
-            default_min_ratio=0.80,
-            last_k_key="last_k_frames",
-            default_last_k=5,
-        )
+        target_geom_set = set(resolve_target_geoms(model, target_gid, scene_targets, target_name))
+        if initial_contact:
+            pre_grasp_vis = {
+                "passed": False,
+                "reason": "initial_contact_at_frame_zero",
+                "camera_profile": cam_id or "d455",
+                "max_visible_px": 0.0,
+                "valid_depth_ratio": 0.0,
+                "unoccluded_ratio": 0.0,
+                "visible_frame_ratio": 0.0,
+                "last_k_visible": False,
+                "last_k_checked": 0,
+                "samples_checked": 0,
+                "in_fov_frames": 0,
+                "best_frame": -1,
+            }
+        else:
+            # Pre-grasp / approach window: last 2.5 s strictly leading into manipulation onset
+            pre_end = max(0, onset - 1) if onset > 0 else 0
+            win_start = max(0, pre_end - int(2.5 * FPS))
+            tail_frames = list(range(max(win_start, pre_end - last_k + 1), pre_end + 1))
+            pre_samples = sorted(set(list(range(win_start, pre_end + 1, stride_20hz)) + tail_frames))
+            pre_grasp_vis = _evaluate_visibility_stage(
+                model,
+                data,
+                qpos_log,
+                target_gid,
+                pre_samples,
+                cam_id,
+                spec.visibility_policy,
+                target_geom_set=target_geom_set,
+                min_ratio_key="min_approach_visible_ratio",
+                default_min_ratio=0.80,
+                last_k_key="last_k_frames",
+                default_last_k=5,
+            )
 
         stages_vis: dict[str, dict] = {"pre_grasp": pre_grasp_vis}
         v_vis_passed = bool(pre_grasp_vis["passed"])
 
-        # Pre-place / destination visibility check whenever a destination geom is present
-        if dest_gid is not None and n > onset + 2:
-            release_idx = int(contact_hits[-1]) if len(contact_hits) and int(contact_hits[-1]) > onset else (n - 1)
-            dest_lo = max(onset, release_idx - int(2.5 * FPS))
-            dest_last_k = max(1, int(spec.visibility_policy.get("destination_last_k_frames", 3)))
-            dest_tail = list(range(max(dest_lo, release_idx - dest_last_k + 1), release_idx + 1))
-            dest_samples = sorted(set(list(range(dest_lo, release_idx + 1, stride_20hz)) + dest_tail))
-            pre_place_vis = _evaluate_visibility_stage(
-                model,
-                data,
-                qpos_log,
-                dest_gid,
-                dest_samples,
-                cam_id,
-                spec.visibility_policy,
-                min_ratio_key="destination_min_visible_ratio",
-                default_min_ratio=0.60,
-                last_k_key="destination_last_k_frames",
-                default_last_k=3,
-            )
+        # Pre-place / destination visibility check: fail-closed when placement is required!
+        if requires_place_vis or dest_gid is not None:
+            if dest_gid is None or n <= onset + 2:
+                pre_place_vis = {
+                    "passed": False,
+                    "reason": "destination_unresolved_or_no_post_onset_window",
+                    "camera_profile": cam_id or "d455",
+                    "max_visible_px": 0.0,
+                    "valid_depth_ratio": 0.0,
+                    "unoccluded_ratio": 0.0,
+                    "visible_frame_ratio": 0.0,
+                    "last_k_visible": False,
+                    "last_k_checked": 0,
+                    "samples_checked": 0,
+                    "in_fov_frames": 0,
+                    "best_frame": -1,
+                }
+            else:
+                dest_geom_set = set(resolve_target_geoms(model, dest_gid, scene_targets, dest_hint))
+                release_idx = int(contact_hits[-1]) if len(contact_hits) and int(contact_hits[-1]) > onset else (n - 1)
+                dest_lo = max(onset, release_idx - int(2.5 * FPS))
+                dest_last_k = max(1, int(spec.visibility_policy.get("destination_last_k_frames", 3)))
+                dest_tail = list(range(max(dest_lo, release_idx - dest_last_k + 1), release_idx + 1))
+                dest_samples = sorted(set(list(range(dest_lo, release_idx + 1, stride_20hz)) + dest_tail))
+                pre_place_vis = _evaluate_visibility_stage(
+                    model,
+                    data,
+                    qpos_log,
+                    dest_gid,
+                    dest_samples,
+                    cam_id,
+                    spec.visibility_policy,
+                    target_geom_set=dest_geom_set,
+                    min_ratio_key="destination_min_visible_ratio",
+                    default_min_ratio=0.60,
+                    last_k_key="destination_last_k_frames",
+                    default_last_k=3,
+                )
             stages_vis["pre_place"] = pre_place_vis
             v_vis_passed = bool(v_vis_passed and pre_place_vis["passed"])
+
+        # Multi-object ordered_targets check (e.g. can -> basket, then boxed_food -> basket)
+        ordered_pairs = spec.objects.get("ordered_targets") or []
+        if ordered_pairs and len(ordered_pairs) > 1:
+            sub_results = {}
+            for pair_idx, pair in enumerate(ordered_pairs[1:], start=2):
+                obj_r, dst_r = str(pair[0]), str(pair[1])
+                og = _resolve_geom_from_targets(model, scene_targets, obj_r) or _resolve_target_geom(model, obj_r)
+                dg = _resolve_geom_from_targets(model, scene_targets, dst_r) or _resolve_target_geom(model, dst_r)
+                if og is None or dg is None:
+                    sub_results[f"pair_{pair_idx}:{obj_r}->{dst_r}"] = {"passed": False, "reason": "unresolved_pair_geom"}
+                    v_vis_passed = False
+                    v2["passed"] = False
+                    continue
+                og_c = resolve_target_geoms(model, og, scene_targets, obj_r, collision_only=True)
+                o_pos = np.zeros((n, 3))
+                o_dist = np.full(n, np.inf)
+                for i in range(n):
+                    data.qpos[:] = qpos_log[i]
+                    mujoco.mj_kinematics(model, data)
+                    o_pos[i] = data.geom_xpos[og]
+                    if (i % contact_stride == 0 or i == n - 1) and all_allowed:
+                        o_dist[i] = min(mujoco.mj_geomDistance(model, data, tg, g, 0.25, None) for tg in og_c for g in all_allowed)
+                if contact_stride > 1:
+                    lv = o_dist[0]
+                    for i in range(n):
+                        if np.isfinite(o_dist[i]):
+                            lv = o_dist[i]
+                        else:
+                            o_dist[i] = lv
+                o_hits = np.where(o_dist <= contact_dist)[0]
+                o_contact_ok = bool(len(o_hits) / FPS >= min_contact_s)
+                o_onset = int(o_hits[0]) if len(o_hits) > 0 else (n - 1)
+                if len(o_hits) == 0 or o_onset == 0:
+                    o_vis = {"passed": False, "reason": "no_pre_contact_window"}
+                    d_vis = {"passed": False, "reason": "no_release_window"}
+                else:
+                    pe = max(0, o_onset - 1)
+                    ws = max(0, pe - int(2.5 * FPS))
+                    tf = list(range(max(ws, pe - last_k + 1), pe + 1))
+                    ps = sorted(set(list(range(ws, pe + 1, stride_20hz)) + tf))
+                    o_vis = _evaluate_visibility_stage(
+                        model, data, qpos_log, og, ps, cam_id, spec.visibility_policy,
+                        target_geom_set=set(resolve_target_geoms(model, og, scene_targets, obj_r)),
+                    )
+                    rel_i = int(o_hits[-1])
+                    dl = max(o_onset, rel_i - int(2.5 * FPS))
+                    dk = max(1, int(spec.visibility_policy.get("destination_last_k_frames", 3)))
+                    dtail = list(range(max(dl, rel_i - dk + 1), rel_i + 1))
+                    dsamp = sorted(set(list(range(dl, rel_i + 1, stride_20hz)) + dtail))
+                    d_vis = _evaluate_visibility_stage(
+                        model, data, qpos_log, dg, dsamp, cam_id, spec.visibility_policy,
+                        target_geom_set=set(resolve_target_geoms(model, dg, scene_targets, dst_r)),
+                        min_ratio_key="destination_min_visible_ratio", default_min_ratio=0.60,
+                        last_k_key="destination_last_k_frames", default_last_k=3,
+                    )
+                pair_ok = bool(o_contact_ok and o_vis["passed"] and d_vis["passed"])
+                sub_results[f"pair_{pair_idx}:{obj_r}->{dst_r}"] = {
+                    "passed": pair_ok, "contact_ok": o_contact_ok, "pre_grasp": o_vis, "pre_place": d_vis,
+                }
+                if not o_contact_ok:
+                    v2["passed"] = False
+                if not (o_vis["passed"] and d_vis["passed"]):
+                    v_vis_passed = False
+            stages_vis["ordered_targets"] = sub_results
 
         v_vis = {
             **pre_grasp_vis,

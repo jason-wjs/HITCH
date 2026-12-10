@@ -96,9 +96,17 @@ def storyboard_from_task_spec(spec: TaskSpec, targets: dict | None = None) -> St
     stages: list[StoryboardStage] = []
     if isinstance(art, dict) and (spec.goal.get("is_articulated") or not objs):
         role = str(spec.objects.get("target") or art.get("category") or "drawer").lower()
+        is_close = (
+            "close" in spec.task_id.lower()
+            or "close" in spec.instruction.lower()
+            or "shut" in spec.instruction.lower()
+            or spec.goal.get("action") == "close"
+        )
+        stage_id = "articulate_close" if is_close else "articulate_open"
+        verb = f"push {art.get('type', 'slide')} joint closed smoothly" if is_close else f"pull {art.get('type', 'slide')} joint open smoothly"
         stages = [
             StoryboardStage("approach_look_handle", "approach", role, "walk to articulated handle and verify ZED visibility"),
-            StoryboardStage("articulate_open", "articulate", role, f"pull {art.get('type', 'slide')} joint open smoothly"),
+            StoryboardStage(stage_id, "articulate", role, verb),
         ]
     else:
         dest = str(spec.objects.get("destination_hint") or "")

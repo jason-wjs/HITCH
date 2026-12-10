@@ -394,6 +394,9 @@ def run_visual_cap(
         "hand": profile.hand,
         "camera": profile.camera,
         "perception_mode": "visual_only",
+        "execution_mode": "cap_visual",
+        "turn_actor": "cap_visual",
+        "tool_surface": "cap_internal",
         "actor_type": "cap_visual",
         "target": target,
     }
@@ -409,6 +412,7 @@ def run_visual_cap(
         (record_dir / "prompt.txt").write_text(canonical.instruction + "\n")
 
         broker = RobotBroker(session, workspace, record_dir, max_calls, public_workspace=str(workspace))
+        broker.set_provenance(turn_actor="cap_visual", tool_surface="cap_internal")
         obs = broker.dispatch({"op": "observe", "args": {}})
         goal_pred = canonical.goal.get("predicate", "lifted_hold")
         hold_s = float(canonical.goal.get("hold_s", 0.5))

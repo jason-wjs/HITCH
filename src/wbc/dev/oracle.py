@@ -23,6 +23,7 @@ from wbc.eval.verifier import (
     _resolve_geom_from_targets,
     _resolve_target_geom,
     _root_addresses,
+    resolve_target_geoms,
 )
 from wbc.robot.hands import HANDS, current_hand
 from wbc_link_server.sensors.frame_ring import FrameRing
@@ -289,7 +290,6 @@ class SceneOracle:
         """Exact live 3D raycast visibility check in the current ego camera (matches Verifier v2)."""
         self.sync()
         gid = self.resolve_geom(role)
-        bid = int(self.model.geom_bodyid[gid])
         torso_to_opt, fx, fy, width, height, min_depth = _camera_params(self.model, self.camera_profile)
         cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
 
@@ -361,6 +361,7 @@ class SceneOracle:
 
         geom_hit = np.zeros(1, dtype=np.int32)
         unoccluded = np.zeros(len(pts_world), dtype=bool)
+        valid_target_gids = set(resolve_target_geoms(self.model, gid, self.scene_targets, role))
         for pi in np.where(in_frame)[0]:
             vec = pts_world[pi] - cam_origin
             dist = float(np.linalg.norm(vec))
@@ -368,8 +369,7 @@ class SceneOracle:
                 continue
             hit_dist = mujoco.mj_ray(self.model, self.data, cam_origin, vec / dist, None, 1, int(self.torso_id), geom_hit)
             hit_g = int(geom_hit[0])
-            hit_same = hit_g >= 0 and int(self.model.geom_bodyid[hit_g]) == bid
-            if hit_g == gid or hit_same or (hit_dist < 0) or (hit_dist >= dist - 0.025):
+            if (hit_g in valid_target_gids) or (hit_dist < 0) or (hit_dist >= dist - 0.025):
                 unoccluded[pi] = True
 
         n_unocc = int(np.sum(unoccluded))
@@ -402,14 +402,21 @@ class SceneOracle:
         }
 
     def query_contact(self, role: str, side: str | None = None) -> float:
-        """Minimum distance (m) from allowed effector geoms to ``role`` (<= 0.02 m means contact)."""
+        """Minimum distance (m) from allowed effector geoms to all semantic collision geoms of ``role``."""
         self.sync()
         gid = self.resolve_geom(role)
+        target_gids = resolve_target_geoms(self.model, gid, self.scene_targets, role, collision_only=True)
         sides = (side,) if side in SIDES else SIDES
         gids = [g for s in sides for g in self._allowed_geoms.get(s, ())]
-        if not gids:
+        if not gids or not target_gids:
             return float("inf")
-        return float(min(mujoco.mj_geomDistance(self.model, self.data, gid, g, 0.5, None) for g in gids))
+        return float(
+            min(
+                mujoco.mj_geomDistance(self.model, self.data, tg, g, 0.5, None)
+                for tg in target_gids
+                for g in gids
+            )
+        )
 
     def check_benchmark_terminal(self) -> dict | None:
         """Read private LocoManiLab terminal status (only used to stop episode cleanly when terminal)."""

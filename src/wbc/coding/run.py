@@ -416,7 +416,8 @@ def main():
         "camera": args.camera or (targets.camera(target) if targets.is_sim(target) else None),
         "perception_mode": "visual_only",
         "execution_mode": "llm",
-        "tool_surface": "public_mcp",
+        "turn_actor": "llm",
+        "tool_surface": "public_mcp" if args.interface == "mcp" else "python_api",
         "actor_type": f"llm_{args.interface}",
         "service_tier": args.service_tier,
         "max_decisions": decisions if provider else None,
@@ -528,6 +529,7 @@ def main():
                 broker = server.broker = RobotBroker(
                     session, workspace, record_dir, args.max_calls, public_workspace=public_workspace
                 )
+                broker.set_provenance(turn_actor="llm", tool_surface=record["tool_surface"])
                 observation = broker.dispatch({"op": "observe", "args": {}})
                 if fault := _robot_down({"calls": observation["calls"]}):
                     raise RuntimeError(fault)

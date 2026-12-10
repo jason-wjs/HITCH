@@ -118,6 +118,7 @@ def make_scene(seed: int = 0) -> dict:
             "item_mass_kg": box_mass,
             "source": {"centre": stool_xy, "half": stool_half, "height": stool_h},
             "destination": {
+                "name": "destination_support_0",
                 "type": "table",
                 "centre": table_xy,
                 "yaw": 0.0,

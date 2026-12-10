@@ -95,9 +95,11 @@ class JsonServer:
         journal: Path | None = None,
         quiet: tuple[str, ...] = ("/state",),
         files: Path | None = None,
+        deny_files: tuple[str, ...] = (),
     ):
         lock = threading.Lock()
         root = None if files is None else Path(files).resolve()
+        denied = set(deny_files)
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -154,7 +156,7 @@ class JsonServer:
 
             def _file(self) -> None:
                 path = (root / unquote(self.path[len("/files/") :])).resolve()
-                if not path.is_relative_to(root) or not path.is_file():
+                if not path.is_relative_to(root) or not path.is_file() or path.name in denied:
                     encoded = json.dumps({"ok": False, "error": {"code": "NOT_FOUND", "message": "no such file"}})
                     self.send_response(404)
                     self.send_header("Content-Type", "application/json")

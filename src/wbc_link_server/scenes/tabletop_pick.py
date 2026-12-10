@@ -295,7 +295,13 @@ def make_scene(seed=0):
             "item_family": target[1],
             "item_height": float(target[2]),
             "destination": facts
-            | {"centre": fixture["pos"][:2], "yaw": fixture["yaw"], "base_z": fixture["pos"][2], "on": place_on["id"]},
+            | {
+                "name": fixture["id"],
+                "centre": fixture["pos"][:2],
+                "yaw": fixture["yaw"],
+                "base_z": fixture["pos"][2],
+                "on": place_on["id"],
+            },
             "destination_hint_deg": hint,
         },
     }

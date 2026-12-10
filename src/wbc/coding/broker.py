@@ -43,8 +43,8 @@ class RobotBroker:
         self._sequence = 0
         self._lock = threading.Lock()
         self.provenance: dict[str, str | None] = {
-            "turn_actor": "llm",
-            "tool_surface": "public_mcp",
+            "turn_actor": None,
+            "tool_surface": None,
             "stage_id": None,
             "recovery_trigger": None,
         }

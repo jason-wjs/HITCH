@@ -9,6 +9,7 @@ CLI entrypoints:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,6 +38,32 @@ from wbc.eval.verifier import verify
 from wbc.paths import PROJECT
 from wbc.robot.profiles import apply_profile_env, get_profile
 from wbc.session import client
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def _job_fingerprint(job: dict) -> str:
+    teacher_path = Path(job["teacher"]).resolve()
+    teacher_sha = hashlib.sha256(teacher_path.read_bytes()).hexdigest() if teacher_path.is_file() else "missing"
+    canonical = {
+        "task": str(job["task"]),
+        "teacher": str(teacher_path),
+        "teacher_sha256": teacher_sha,
+        "profile": str(job.get("profile", "g1_revo2_zedmini")),
+        "seed": int(job.get("seed", 0)),
+        "episode": int(job.get("episode", 0)),
+        "spawn_yaw_deg": float(job.get("spawn_yaw_deg", 0.0)),
+        "max_calls": int(job.get("max_calls", 45)),
+        "wall_seconds": float(job.get("wall_seconds", 160)),
+        "run_robustness": bool(job.get("run_robustness", False)),
+        "is_recovery": bool(job.get("is_recovery", False)),
+    }
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
 
 
 def _ensure_benchmark_python(env: dict[str, str]) -> dict[str, str]:
@@ -133,12 +160,22 @@ def run_teacher_episode(
     session = None
     sim_dir: Path | None = None
     broker: RobotBroker | None = None
+    session_file = root / "active_session.json"
     started_mono = time.monotonic()
+
+    def _on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt("SIGTERM received")
+
+    prev_sigterm = None
+    if os.getpid():
+        with suppress(ValueError, OSError):
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         teacher_fn = load_teacher_fn(teacher_path)
         connected = client.connect(target, root=root)
         session = connected["session"]
         record["session_id"] = connected["session_id"]
+        _atomic_write_text(session_file, json.dumps({"session": session, "session_id": connected["session_id"]}) + "\n")
         sim_dir = root / "sessions" / connected["session_id"] / "runtime" / "sim"
         scene_spec = json.loads((sim_dir / "scene_spec.json").read_text()) if (sim_dir / "scene_spec.json").is_file() else {}
         task_spec = from_scene_spec(scene_spec)
@@ -158,15 +195,20 @@ def run_teacher_episode(
             bench_now = oracle.check_benchmark_terminal() or {}
             env.finish(bool(bench_now.get("success", False)), f"teacher completed ({task_id})")
         record["stop"] = "teacher_done"
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         record["stop"] = "teacher_error"
         record["error"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if prev_sigterm is not None:
+            with suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         if session:
             try:
                 client.call(session, "close")
             except Exception as exc:
                 record["close_error"] = repr(exc)
+        with suppress(OSError):
+            session_file.unlink()
         if broker is not None:
             record["robot_calls"] = broker.calls
             record["self_report"] = broker.finished
@@ -392,7 +434,8 @@ def synthesize_teacher(
             prompt_parts.append(f"Previous evaluation failure diagnostic (fix ALL listed failure_reasons):\n{last_diag}")
 
         code = _call_flagship_coder("\n\n".join(prompt_parts), provider=provider, model=model, effort=effort)
-        out_teacher.write_text(code)
+        cand_path = root / f"iter_{it:02d}" / "candidate_teacher.py"
+        _atomic_write_text(cand_path, code)
         prev_code = code
 
         iter_runs = []
@@ -402,7 +445,7 @@ def synthesize_teacher(
         for ep_idx in verify_episodes:
             res = run_teacher_episode(
                 task_id,
-                out_teacher,
+                cand_path,
                 root / f"iter_{it:02d}" / f"ep_{ep_idx:02d}",
                 profile_name=profile_name,
                 episode_idx=ep_idx,
@@ -436,9 +479,10 @@ def synthesize_teacher(
         last_diag = "\n---\n".join(diags)
         if all_ok:
             converged = True
+            _atomic_write_text(out_teacher, code)
             break
     if not converged and best_code and best_passed_count > 0:
-        out_teacher.write_text(best_code)
+        _atomic_write_text(root / "best_unconverged_candidate.py", best_code)
 
     report = {
         "task_id": task_id,
@@ -456,13 +500,32 @@ def synthesize_teacher(
 
 
 # ------------------------------------------------------------------ Zero-LLM View-Aware Concurrent Expander
+def _close_active_session(job_dir: Path) -> None:
+    session_file = job_dir / "active_session.json"
+    if not session_file.is_file():
+        return
+    try:
+        info = json.loads(session_file.read_text())
+        sess = info.get("session")
+        if sess:
+            client.call(sess, "close")
+    except Exception:
+        pass
+    with suppress(OSError):
+        session_file.unlink()
+
+
 def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
     job_id = str(job["id"])
     job_dir = out_dir / "jobs" / job_id
     result_path = job_dir / "result.json"
+    fp = _job_fingerprint(job)
     if job.get("_resume") and result_path.is_file():
-        existing = json.loads(result_path.read_text())
-        if existing.get("status") == "ok":
+        try:
+            existing = json.loads(result_path.read_text())
+        except Exception:
+            existing = {}
+        if existing.get("status") == "ok" and existing.get("fingerprint") == fp:
             existing["resumed"] = True
             return existing
 
@@ -499,80 +562,112 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
     env = _ensure_benchmark_python(apply_profile_env(os.environ, get_profile(job.get("profile", "g1_revo2_zedmini"))))
     if job.get("_start_delay_s"):
         time.sleep(float(job["_start_delay_s"]))
-    started = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
+
+    res: dict = {}
+    for attempt in range(2):
+        started = time.monotonic()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
         try:
-            proc.wait(timeout=8)
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            rc = proc.returncode
         except subprocess.TimeoutExpired:
+            _close_active_session(job_dir)
             with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5)
-        res = {
-            "id": job_id,
-            "task": job["task"],
-            "episode": job.get("episode", 0),
-            "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
-            "status": "timeout",
-            "passed_vla": False,
-            "wall_s": round(time.monotonic() - started, 2),
-            "failure_reasons": ["infra:timeout"],
-        }
-        result_path.write_text(json.dumps(res, indent=2) + "\n")
-        return res
-
-    # Parse last JSON line emitted by run-one
-    parsed = None
-    for line in reversed(stdout.splitlines()):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
+                os.killpg(proc.pid, signal.SIGTERM)
             try:
-                parsed = json.loads(line)
-                break
-            except Exception:
-                pass
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            _close_active_session(job_dir)
+            res = {
+                "id": job_id,
+                "fingerprint": fp,
+                "task": job["task"],
+                "episode": job.get("episode", 0),
+                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "status": "timeout",
+                "passed_vla": False,
+                "wall_s": round(time.monotonic() - started, 2),
+                "failure_reasons": ["infra:timeout"],
+            }
+            _atomic_write_text(result_path, json.dumps(res, indent=2) + "\n")
+            return res
 
-    if parsed is None:
-        res = {
-            "id": job_id,
-            "task": job["task"],
-            "episode": job.get("episode", 0),
-            "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
-            "status": f"error_rc_{rc}",
-            "passed_vla": False,
-            "wall_s": round(time.monotonic() - started, 2),
-            "stderr_tail": stderr[-600:],
-            "failure_reasons": [f"infra:rc_{rc}"],
-        }
-    else:
-        vs = parsed.get("verdict_summary") or {}
-        res = {
-            "id": job_id,
-            "task": job["task"],
-            "episode": job.get("episode", 0),
-            "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
-            "is_recovery": bool(parsed.get("is_recovery", False)),
-            "status": "ok",
-            "passed_vla": bool(vs.get("passed_vla")),
-            "passed_rua_sft": bool(vs.get("passed_rua_sft")),
-            "v1_passed": bool(vs.get("v1_passed")),
-            "v2_passed": bool(vs.get("v2_passed")),
-            "v3_passed": bool(vs.get("v3_passed")),
-            "v_vis_passed": bool(vs.get("v_vis_passed")),
-            "v_pace_passed": bool(vs.get("v_pace_passed")),
-            "v5_pass_rate": vs.get("v5_pass_rate"),
-            "failure_reasons": vs.get("failure_reasons", []),
-            "wall_s": parsed.get("wall_s", round(time.monotonic() - started, 2)),
-            "episode_dir": parsed.get("episode_dir"),
-            "sim_dir": parsed.get("sim_dir"),
-            "error": parsed.get("error"),
-        }
-    result_path.write_text(json.dumps(res, indent=2) + "\n")
+        parsed = None
+        for line in reversed(stdout.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    break
+                except Exception:
+                    pass
+
+        if parsed is None:
+            res = {
+                "id": job_id,
+                "fingerprint": fp,
+                "task": job["task"],
+                "episode": job.get("episode", 0),
+                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "status": f"error_rc_{rc}",
+                "passed_vla": False,
+                "wall_s": round(time.monotonic() - started, 2),
+                "stderr_tail": stderr[-600:],
+                "failure_reasons": [f"infra:rc_{rc}"],
+            }
+            break
+
+        err_txt = parsed.get("error")
+        vs = parsed.get("verdict_summary")
+        # Retry once on transient LocoManiLab XML temp-file startup race
+        if attempt == 0 and err_txt and "simulator exited" in str(err_txt):
+            time.sleep(2.5)
+            continue
+
+        if err_txt or not isinstance(vs, dict):
+            res = {
+                "id": job_id,
+                "fingerprint": fp,
+                "task": job["task"],
+                "episode": job.get("episode", 0),
+                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "is_recovery": bool(parsed.get("is_recovery", False)),
+                "status": "infra_error",
+                "passed_vla": False,
+                "wall_s": parsed.get("wall_s", round(time.monotonic() - started, 2)),
+                "episode_dir": parsed.get("episode_dir"),
+                "sim_dir": parsed.get("sim_dir"),
+                "error": err_txt or parsed.get("verdict_error") or "missing_verdict",
+                "failure_reasons": ["infra:startup_or_verdict_error"],
+            }
+        else:
+            res = {
+                "id": job_id,
+                "fingerprint": fp,
+                "task": job["task"],
+                "episode": job.get("episode", 0),
+                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "is_recovery": bool(parsed.get("is_recovery", False)),
+                "status": "ok",
+                "passed_vla": bool(vs.get("passed_vla")),
+                "passed_rua_sft": bool(vs.get("passed_rua_sft")),
+                "v1_passed": bool(vs.get("v1_passed")),
+                "v2_passed": bool(vs.get("v2_passed")),
+                "v3_passed": bool(vs.get("v3_passed")),
+                "v_vis_passed": bool(vs.get("v_vis_passed")),
+                "v_pace_passed": bool(vs.get("v_pace_passed")),
+                "v5_pass_rate": vs.get("v5_pass_rate"),
+                "failure_reasons": vs.get("failure_reasons", []),
+                "wall_s": parsed.get("wall_s", round(time.monotonic() - started, 2)),
+                "episode_dir": parsed.get("episode_dir"),
+                "sim_dir": parsed.get("sim_dir"),
+                "error": None,
+            }
+        break
+    _atomic_write_text(result_path, json.dumps(res, indent=2) + "\n")
     return res
 
 
@@ -585,6 +680,10 @@ def expand_teacher_batch(
     timeout_s: float = 210.0,
 ) -> dict:
     """Run zero-LLM view-aware concurrent expansion across jobs and aggregate full-denominator metrics."""
+    ids = [str(j["id"]) for j in jobs]
+    dups = sorted({jid for jid in ids if ids.count(jid) > 1})
+    if dups:
+        raise ValueError(f"duplicate expansion job ids: {dups}")
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     w = max(1, int(workers))

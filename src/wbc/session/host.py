@@ -55,7 +55,13 @@ class Host:
         session.monitored = True
         self.closed = threading.Event()
         routes = {("POST", "/call"): self.call, ("GET", "/health"): self.health}
-        self.server = JsonServer(routes, port=port, quiet=("/call", "/health"), files=session.dir)
+        self.server = JsonServer(
+            routes,
+            port=port,
+            quiet=("/call", "/health"),
+            files=session.dir,
+            deny_files=("scene_targets.json",),
+        )
         self.monitor = threading.Thread(target=self._monitor, name="monitor", daemon=True)
 
     @property

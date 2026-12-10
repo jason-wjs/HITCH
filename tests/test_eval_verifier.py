@@ -117,9 +117,15 @@ def _write_synthetic_sim(
         "hand": hand_name,
         "camera": camera,
         "perception_mode": perception_mode,
+        "execution_mode": "llm",
+        "tool_surface": "public_mcp",
+        "turn_actor": "llm",
         "self_report": {"success": claimed_success, "summary": "test"} if claimed_success is not None else None,
     }
     (ep_dir / "episode.json").write_text(json.dumps(ep))
+    (ep_dir / "robot.jsonl").write_text(
+        json.dumps({"event": "request", "sequence": 1, "payload": {"op": "observe", "args": {}}, "tool_surface": "public_mcp", "turn_actor": "llm"}) + "\n"
+    )
     return sim_dir, ep_dir
 
 
@@ -313,6 +319,61 @@ class EvalVerifierTests(unittest.TestCase):
             v = verify(sim_dir, episode_dir=ep_dir, hand_name="revo2", camera_profile="zed_mini")
             self.assertFalse(v["v_pace"]["passed"], v["v_pace"])
             self.assertIn("v_pace:pacing_or_smoothness_failed", v["failure_reasons"])
+
+    def test_code_review_regressions_worldbody_occlusion_last_k_placement_and_sparse_stall(self):
+        """Astra P1/P2 regressions: worldbody occlusion, strict last_k, required placement fail-closed, 2-sample stall."""
+        from wbc.eval.verifier import _evaluate_pacing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_dir, ep_dir = _write_synthetic_sim(Path(tmp) / "sim", lift_m=0.08, bring_hand_to_target=True)
+            xml_path = sim_dir / "scene.xml"
+            xml = xml_path.read_text()
+            # 1) P1 #2: Both target destination AND opaque occluder wall live on worldbody (bodyid == 0)
+            static_dest = '<geom name="static_bin" type="box" pos="0.65 0.0 0.85" size="0.06 0.06 0.06" rgba="0.1 0.8 0.1 1"/>'
+            wall = '<geom name="wb_wall" type="box" pos="0.32 0.0 0.90" size="0.02 0.80 0.50" rgba="0.4 0.4 0.4 1"/>'
+            xml_path.write_text(xml.replace("</worldbody>", f"  {static_dest}\n  {wall}\n</worldbody>"))
+            spec = load_task_spec(S4_SPEC)
+            wb_spec = type(spec)(**{**spec.to_json(), "objects": {**spec.objects, "destination_hint": "static_bin"}})
+            v_wb = verify(sim_dir, episode_dir=ep_dir, task_spec=wb_spec, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_wb["v_vis"]["stages"]["pre_place"]["passed"])
+            self.assertEqual(v_wb["v_vis"]["stages"]["pre_place"]["unoccluded_ratio"], 0.0)
+
+            # 2) P1 #1: Required placement stage with unresolved destination fails closed
+            req_place_spec = type(spec)(
+                **{
+                    **spec.to_json(),
+                    "goal": {**spec.goal, "predicate": "placed_in"},
+                    "objects": {**spec.objects, "destination": {"type": "bin", "centre": [0.6, 0.0], "yaw": 0.0, "inner_half": [0.12, 0.12]}},
+                }
+            )
+            v_req = verify(sim_dir, episode_dir=ep_dir, task_spec=req_place_spec, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_req["v_vis"]["stages"]["pre_place"]["passed"])
+            self.assertFalse(v_req["v_vis"]["passed"])
+
+            # 3) P1 #3: Contact at frame 0 (initial contact) fails closed on pre_grasp V_vis
+            sim0, ep0 = _write_synthetic_sim(Path(tmp) / "sim0", lift_m=0.08, bring_hand_to_target=True)
+            m0 = mujoco.MjModel.from_xml_path(str(sim0 / "scene.xml"))
+            d0 = mujoco.MjData(m0)
+            mj_mug_j = m0.joint("ceramic_mug_free").qposadr[0]
+            npz0 = sim0 / "physics_0000.npz"
+            with np.load(npz0, allow_pickle=False) as d:
+                q0 = d["qpos"].copy()
+                d0.qpos[:] = q0[0]
+                mujoco.mj_kinematics(m0, d0)
+                q0[:10, mj_mug_j : mj_mug_j + 3] = d0.site("right_palm").xpos
+                np.savez_compressed(npz0, qpos=q0, qvel=d["qvel"], time=d["time"], target=d["target"])
+            v_f0 = verify(sim0, episode_dir=ep0, hand_name="revo2", camera_profile="zed_mini")
+            self.assertFalse(v_f0["v_vis"]["passed"])
+            self.assertEqual(v_f0["v_vis"]["stages"]["pre_grasp"].get("reason"), "initial_contact_at_frame_zero")
+
+            # 4) P2: Sparse 2-sample motion separated by a 3.2 s stall MUST fail V_pace (and cap_visual uses strict limit)
+            t = np.arange(0, 200, dtype=float) / FPS
+            rq = np.zeros((200, 36))
+            rq[10:, 0] = 0.05  # motion at idx 10
+            rq[170:, 0] = 0.10  # motion at idx 170 (3.2 s later!)
+            vp = _evaluate_pacing(rq, None, t, {}, execution_mode="cap_visual")
+            self.assertFalse(vp["passed"], vp)
+            self.assertGreaterEqual(vp["max_active_stall_s"], 3.0)
 
 
 if __name__ == "__main__":

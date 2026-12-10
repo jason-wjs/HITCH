@@ -62,6 +62,58 @@ class RobotDevTests(unittest.TestCase):
             sb = extract_storyboard_from_episode(ep)
             self.assertEqual([s.kind for s in sb.stages], ["observe", "approach", "grasp", "observe_dest"])
 
+    def test_close_drawer_storyboard_emits_articulate_close(self):
+        spec = from_scene_spec(
+            {
+                "kind": "locomanilab",
+                "benchmark_task": "IThorKitchenCloseDrawer_scene13",
+                "task": {"instruction": "Close the open kitchen drawer."},
+            }
+        )
+        sb = storyboard_from_task_spec(spec, {"articulated": {"type": "slide", "category": "Drawer"}})
+        self.assertEqual([s.stage_id for s in sb.stages], ["approach_look_handle", "articulate_close"])
+        self.assertIn("closed", sb.stages[1].notes)
+
+    def test_expand_rejects_duplicate_ids_and_fingerprints_resume(self):
+        from wbc.dev.engine import _job_fingerprint, expand_teacher_batch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tpath = root / "teacher.py"
+            tpath.write_text("def run_teacher(env, spec): return {}\n")
+            job = {"id": "j1", "task": "T", "teacher": str(tpath), "episode": 0, "spawn_yaw_deg": 0.0}
+            with self.assertRaises(ValueError):
+                expand_teacher_batch([job, dict(job)], root / "out")
+
+            fp1 = _job_fingerprint(job)
+            tpath.write_text("def run_teacher(env, spec): return {'v': 2}\n")
+            fp2 = _job_fingerprint(job)
+            self.assertNotEqual(fp1, fp2)
+
+            # Cached result with matching fingerprint is resumed cleanly
+            jdir = root / "out" / "jobs" / "j1"
+            jdir.mkdir(parents=True)
+            (jdir / "result.json").write_text(json.dumps({"id": "j1", "task": "T", "status": "ok", "fingerprint": fp2, "passed_vla": True, "wall_s": 10.0}))
+            rep = expand_teacher_batch([job], root / "out", resume=True)
+            self.assertEqual(rep["resumed_count"], 1)
+            self.assertEqual(rep["newly_run_count"], 0)
+
+    def test_jsonhttp_blocks_private_scene_targets_sidecar(self):
+        from wbc.core.errors import WbcError
+        from wbc.core.jsonhttp import JsonServer, fetch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "public.txt").write_text("ok")
+            (root / "scene_targets.json").write_text('{"secret": true}')
+            srv = JsonServer({}, files=root, deny_files=("scene_targets.json",)).start()
+            try:
+                self.assertEqual(fetch(f"{srv.url}/files/public.txt"), b"ok")
+                with self.assertRaises(WbcError):
+                    fetch(f"{srv.url}/files/scene_targets.json")
+            finally:
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

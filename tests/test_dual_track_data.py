@@ -56,24 +56,31 @@ def _make_sample_sim_with_dead_time(sim_dir: Path, hand_name: str = "revo2") -> 
     return sim_dir
 
 
-def _make_sample_rua_episode(ep_dir: Path, *, passed: bool = True, perception_mode: str = "visual_only") -> Path:
+def _make_sample_rua_episode(
+    ep_dir: Path,
+    *,
+    passed: bool = True,
+    perception_mode: str = "visual_only",
+    tool_surface: str | None = "public_mcp",
+    actor_type: str = "llm_mcp",
+) -> Path:
     ep_dir.mkdir(parents=True, exist_ok=True)
     img_path = ep_dir / "obs_0.png"
     Image.fromarray(np.full((180, 320, 3), 120, dtype=np.uint8)).save(img_path)
     (ep_dir / "prompt.txt").write_text("Pick up the red ceramic mug.\n")
-    (ep_dir / "episode.json").write_text(
-        json.dumps(
-            {
-                "task": "s4_custom_mug_lift_v1",
-                "profile": "g1_revo2_zedmini",
-                "hand": "revo2",
-                "camera": "zed_mini",
-                "actor_type": "llm_mcp",
-                "perception_mode": perception_mode,
-                "instruction": "Pick up the red ceramic mug.",
-            }
-        )
-    )
+    ep_meta = {
+        "task": "s4_custom_mug_lift_v1",
+        "profile": "g1_revo2_zedmini",
+        "hand": "revo2",
+        "camera": "zed_mini",
+        "actor_type": actor_type,
+        "execution_mode": "llm" if actor_type == "llm_mcp" else actor_type,
+        "perception_mode": perception_mode,
+        "instruction": "Pick up the red ceramic mug.",
+    }
+    if tool_surface is not None:
+        ep_meta["tool_surface"] = tool_surface
+    (ep_dir / "episode.json").write_text(json.dumps(ep_meta))
     events = [
         {"op": "observe", "args": {}, "text": "Observation obs-1", "images": [{"path": str(img_path)}]},
         {
@@ -90,6 +97,9 @@ def _make_sample_rua_episode(ep_dir: Path, *, passed: bool = True, perception_mo
         },
         {"op": "finish", "args": {"success": passed, "summary": "done"}, "text": "finished", "images": []},
     ]
+    if tool_surface is not None:
+        for ev in events:
+            ev["tool_surface"] = tool_surface
     with (ep_dir / "robot.jsonl").open("w") as f:
         for ev in events:
             f.write(json.dumps(ev) + "\n")
@@ -148,10 +158,17 @@ class DualTrackDataTests(unittest.TestCase):
             ep_priv = _make_sample_rua_episode(root / "ep_priv", passed=True, perception_mode="privileged_sim")
             ep_no_verdict = _make_sample_rua_episode(root / "ep_no_verdict", passed=True, perception_mode="visual_only")
             (ep_no_verdict / "verdict.json").unlink()
+            # P0 regression: archived visual_cap / missing tool_surface with forged positive verdict MUST be rejected!
+            ep_cap_legacy = _make_sample_rua_episode(
+                root / "ep_cap_legacy", passed=True, perception_mode="visual_only", tool_surface=None, actor_type="cap_visual"
+            )
+            ep_python_api = _make_sample_rua_episode(
+                root / "ep_python_api", passed=True, perception_mode="visual_only", tool_surface="python_api", actor_type="llm_python"
+            )
 
             out_dir = root / "fast_rua"
             summary = export_fast_rua_dataset(
-                [{"episode_dir": d} for d in (ep1, ep2, ep_fail, ep_priv, ep_no_verdict)],
+                [{"episode_dir": d} for d in (ep1, ep2, ep_fail, ep_priv, ep_no_verdict, ep_cap_legacy, ep_python_api)],
                 out_dir,
                 val_ratio=0.5,
                 seed=0,
@@ -159,7 +176,8 @@ class DualTrackDataTests(unittest.TestCase):
             self.assertEqual(summary["train_episodes"], 1)
             self.assertEqual(summary["val_episodes"], 1)
             self.assertEqual(summary["dpo_candidates"], 1)
-            self.assertEqual(summary["skipped_non_visual"], 1)
+            self.assertEqual(summary["skipped_non_visual"], 3)
+            self.assertEqual(summary["skipped_privileged"], 1)
 
             val = validate_fast_rua_dataset(out_dir)
             self.assertTrue(val["valid"], val["errors"])
