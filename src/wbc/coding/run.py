@@ -36,6 +36,9 @@ from wbc.coding.mcp_server import server_config, vlm_image
 from wbc.coding.providers import PROVIDERS, Provider, key_from_file, write_catalog
 from wbc.coding.subscription import CHATGPT_MODEL, CHATGPT_REASONING, resolve_codex_binary, subscription_env
 from wbc.core import target as targets
+from wbc.eval.spec import from_scene_spec, load_task_spec
+from wbc.eval.verifier import verify
+from wbc.robot.profiles import PROFILES, current_profile, get_profile
 from wbc.session import client
 
 HERE = Path(__file__).parent
@@ -221,7 +224,8 @@ def episode_target(task, args):
 
 
 def is_fixed_camera(observation: dict | None, target: str, camera_arg: str | None) -> bool:
-    if camera_arg == "d435" or (targets.is_sim(target) and targets.camera(target) == "d435"):
+    fixed = ("d435", "zed_mini")
+    if camera_arg in fixed or (targets.is_sim(target) and targets.camera(target) in fixed):
         return True
     if not observation:
         return False
@@ -276,7 +280,9 @@ def main():
     parser.add_argument("--target", help="override the task target URL")
     parser.add_argument("--vision", help="camera HTTP URL")
     parser.add_argument("--benchmark-task", help="native LocoManiLab task ID from its pinned tasks.yaml")
-    parser.add_argument("--camera", choices=("d455", "d435"), help="override simulated camera profile")
+    parser.add_argument("--task-spec", type=Path, help="declarative TaskSpec YAML/JSON file (runs sim://declarative)")
+    parser.add_argument("--profile", choices=sorted(PROFILES), help="declaratively select G1 embodiment profile")
+    parser.add_argument("--camera", choices=("d455", "d435", "zed_mini"), help="override simulated camera profile")
     parser.add_argument("--depth-noise-m", type=float, default=0.0, help="simulated depth noise sigma at 1 m")
     parser.add_argument("--provider", choices=(*PROVIDERS, "chatgpt", "antigravity"), default="deepseek")
     parser.add_argument(
@@ -361,14 +367,30 @@ def main():
             text=prompts.SCENE_TASK,
             hand="dex3",
         )
+    elif args.task_spec is not None:
+        spec = load_task_spec(args.task_spec.resolve())
+        os.environ["WBC_TASK_SPEC"] = str(args.task_spec.resolve())
+        seed = 0 if args.seed is None else args.seed
+        task = prompts.Task(
+            name=spec.task_id,
+            target="sim://declarative?" + urlencode({"seed": seed, "paused": 0 if args.unpaused else 1}),
+            max_turns=decisions,
+            text=spec.instruction,
+            hand=None,
+        )
     else:
         task = prompts.Task.load(args.task)
+    profile = get_profile(args.profile) if args.profile else current_profile()
+    if profile is not None:
+        if not args.camera:
+            args.camera = profile.camera
+        os.environ["WBC_PROFILE"] = profile.name
     target = episode_target(task, args)
     if antigravity and not args.probe and not targets.is_sim(target) and not args.allow_real_robot:
         parser.error("--provider antigravity is restricted to sim:// targets (or --probe) unless --allow-real-robot is set")
     if not args.probe and not targets.is_sim(target) and not args.vision:
         parser.error("--vision is required for real-robot runs (e.g. --vision http://127.0.0.1:18764)")
-    hand = task.hand or os.environ.get("WBC_HAND", "rubber")
+    hand = profile.hand if profile is not None else (task.hand or os.environ.get("WBC_HAND", "rubber"))
     os.environ["WBC_HAND"] = hand
     root = args.root.resolve()
     record_dir = root / "episodes" / datetime.now().strftime("coding-%Y%m%d-%H%M%S-%f")
@@ -389,6 +411,11 @@ def main():
         "model": model,
         "reasoning": reasoning,
         "interface": args.interface,
+        "profile": profile.name if profile is not None else None,
+        "hand": hand,
+        "camera": args.camera or (targets.camera(target) if targets.is_sim(target) else None),
+        "perception_mode": "visual_only",
+        "actor_type": f"llm_{args.interface}",
         "service_tier": args.service_tier,
         "max_decisions": decisions if provider else None,
         "max_calls": args.max_calls,
@@ -509,7 +536,12 @@ def main():
                 if sim is None and not initial:
                     raise RuntimeError("real-robot initial observation has no camera image")
                 fixed_camera = is_fixed_camera(observation, target, args.camera)
-                instruction = _scene_task(task, sim) if prompts.SCENE_TASK in task.text else task.text
+                if prompts.SCENE_TASK in task.text:
+                    scene_spec_data = _scene(sim) if sim is not None else {}
+                    instruction = from_scene_spec(scene_spec_data).instruction if scene_spec_data else _scene_task(task, sim)
+                else:
+                    instruction = task.text
+                record["instruction"] = instruction
                 (workspace / "ROBOT.md").write_text(
                     reference(hand, fixed_camera=fixed_camera).replace("/workspace", public_workspace)
                 )
@@ -668,6 +700,26 @@ def main():
                         record["check"] = _check(sim)
                     elif task.name == "flat_walk":
                         record["flat_physics"] = flat_metrics(sim)
+                    if broker:
+                        record["self_report"] = broker.finished
+                    (record_dir / "episode.json").write_text(json.dumps(record, indent=2))
+                    try:
+                        verdict = verify(
+                            sim,
+                            episode_dir=record_dir,
+                            hand_name=hand,
+                            camera_profile=record.get("camera"),
+                            run_robustness=bool(args.task_spec is not None),
+                        )
+                        (record_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+                        record["verdict_summary"] = {
+                            "passed_vla": verdict["passed_vla"],
+                            "passed_rua_sft": verdict["passed_rua_sft"],
+                            "eligible_dpo_negative": verdict["eligible_dpo_negative"],
+                            "failure_reasons": verdict["failure_reasons"],
+                        }
+                    except Exception as error:
+                        record["verdict_error"] = repr(error)
         if server_thread:
             server.shutdown()
             server_thread.join(timeout=5)
