@@ -180,7 +180,10 @@ class ChannelLink:
             if epoch != self.epoch:
                 raise WbcError(ErrorCode.EPOCH_CHANGED, "controller restarted; reconnect")
             if not set(fingers) <= set(SIDES) or not set(fingers.values()) <= set(finger_commands.STATES):
-                raise WbcError(ErrorCode.INVALID_REQUEST, 'fingers maps "left"/"right" to "open" or "closed"')
+                raise WbcError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"fingers maps left/right to one of {list(finger_commands.STATES)}",
+                )
             current = _read(self.runtime / finger_commands.FILE, {"serial": 0, "hands": finger_commands.all_open()})
             if self.paused.is_set():  # answered, never applied
                 self.held_hands.update(fingers)

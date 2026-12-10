@@ -36,6 +36,7 @@ OPTICAL_FROM_MUJOCO = np.diag([1.0, -1.0, -1.0])  # MuJoCo cameras look along -z
 # Conservative empirical close-range cutoff for the fixed G1 D435i setup (matches observed near-range depth dropouts
 # during real crouching runs; datasheet nominal Min-Z for 640x360 depth is 0.15 m, 1280x720 is 0.28 m).
 D435_MIN_DEPTH_M = 0.28
+ZED_MINI_MIN_DEPTH_M = 0.15
 
 
 class SimCamera:
@@ -60,6 +61,9 @@ class SimCamera:
         if camera_profile == "d435":
             width = width or head.D435_WIDTH
             height = height or head.D435_HEIGHT
+        elif camera_profile == "zed_mini":
+            width = width or head.ZED_MINI_WIDTH
+            height = height or head.ZED_MINI_HEIGHT
         else:
             width = width or head.WIDTH
             height = height or head.HEIGHT
@@ -81,6 +85,12 @@ class SimCamera:
             self.model.cam_pos[self.camera_id] = position
             self.model.cam_quat[self.camera_id] = Rotation.from_matrix(rotation).as_quat(scalar_first=True)
             self.model.cam_fovy[self.camera_id] = head.D435_FOVY_DEG
+            self.movable = False
+        elif camera_profile == "zed_mini":
+            position, rotation = head.zed_mini_mujoco_in_torso()
+            self.model.cam_pos[self.camera_id] = position
+            self.model.cam_quat[self.camera_id] = Rotation.from_matrix(rotation).as_quat(scalar_first=True)
+            self.model.cam_fovy[self.camera_id] = head.ZED_MINI_FOVY_DEG
             self.movable = False
         else:
             # the head mount moves the camera only where it is mounted: on the torso
@@ -139,6 +149,8 @@ class SimCamera:
         near = m.vis.map.znear * m.stat.extent
         if self.camera_profile == "d435":
             near = max(near, D435_MIN_DEPTH_M)
+        elif self.camera_profile == "zed_mini":
+            near = max(near, ZED_MINI_MIN_DEPTH_M)
         depth[(depth <= near) | (depth >= self.max_depth) | ~np.isfinite(depth)] = np.nan
         if self.depth_noise_m > 0:
             valid = np.isfinite(depth)
@@ -235,7 +247,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--endpoint-file", type=Path)
-    parser.add_argument("--camera", choices=("d455", "d435"), default="d455")
+    parser.add_argument("--camera", choices=("d455", "d435", "zed_mini"), default="d455")
     parser.add_argument("--depth-noise-m", type=float, default=0.0)
     args = parser.parse_args()
     logs.setup("vision", logs.session_of(args.directory))

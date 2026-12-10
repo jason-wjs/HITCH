@@ -18,6 +18,7 @@ import numpy as np
 from wbc.core.errors import Cause, cause_of
 from wbc.core.layout import FPS  # frame indices in plan findings
 from wbc.core.limits import CHECK_REASONS, SLOWER
+from wbc.link.fingers import STATES as FINGER_STATES
 
 EDGE_SPREAD_M = 0.03  # depth range around a located pixel above which it is probably an edge
 UNITS = ("m", "deg", "m/s", "deg/s", "s", "kg", "N")
@@ -237,7 +238,7 @@ def _hand(side: str, hand: dict, planned: dict | None, deviation: float | None) 
                 f"and {num(intent['from_reference_deg'], 0)}° from it"
             )
     text += "."
-    if hand.get("fingers") in ("open", "closed"):
+    if hand.get("fingers") in FINGER_STATES:
         text += f" Fingers {hand['fingers']}."
     return text
 
@@ -569,7 +570,7 @@ def _grip(record: dict) -> str:
         return text
     grip = record["grip"]
     done = " and ".join(
-        f"the {side} hand's fingers {'closed' if state == 'closed' else 'opened'}"
+        f"the {side} hand's fingers {'opened' if state == 'open' else ('closed' if state == 'closed' else f'set to {state}')}"
         for side, state in grip["commanded"].items()
     )
     if grip["state"] != "done":

@@ -136,8 +136,8 @@ class MujocoBridge(ProtocolBridge):
             changes = self.finger_commands.changes()
             for side, state in changes.items():
                 self.finger_stages.pop(side, None)
-                if state == "closed":
-                    self.set_fingers(side, closed=True)
+                if state != "open":
+                    self.set_fingers(side, closed=state)
                 else:  # thumb first (Hand.release)
                     self.finger_stages[side] = [
                         (self.frame + round(delay * FPS), joints) for delay, joints in current_hand().release()

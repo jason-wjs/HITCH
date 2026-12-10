@@ -333,7 +333,7 @@ def main() -> None:
     p.add_argument("--heading-deg", type=float, default=0.0, help="the robot's start heading")
     p.add_argument("--paused", action="store_true")
     p.add_argument("--no-vision", action="store_true")
-    p.add_argument("--camera", choices=("d455", "d435"), default="d455", help="simulated camera profile")
+    p.add_argument("--camera", choices=("d455", "d435", "zed_mini"), default="d455", help="simulated camera profile")
     p.add_argument("--depth-noise-m", type=float, default=0.0, help="simulated depth noise sigma at 1m (metres)")
     p.add_argument("--viewer", action="store_true", help="open an interactive window (needs a display)")
     p.add_argument("--checkpoint", type=Path, help="controller bundle with deploy.yaml and ONNX")

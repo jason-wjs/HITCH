@@ -124,7 +124,9 @@ class HandCommand:
         doc="how the hand moves with the body: root, world or body; with waypoints, only while the body changes, "
         "the waypoints after it (default without waypoints: rest for an arm at its rest posture, else root)",
     )
-    grip: Literal["open", "closed"] | None = param(None, doc="the fingers after the in-place part")
+    grip: Literal["open", "closed", "power", "pinch", "lateral"] | None = param(
+        None, doc="the fingers after the in-place part (open, closed/power, pinch, lateral)"
+    )
 
     def __post_init__(self):
         if self.home and (self.waypoints or self.follow is not None):

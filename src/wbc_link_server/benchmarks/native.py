@@ -34,10 +34,10 @@ REVISIONS = {
 
 
 def robot_xml(directory: Path) -> tuple[Path, np.ndarray]:
-    """Adapt names / metadata, retaining HITCH's physical robot and Dex3 drives."""
+    """Adapt names / metadata, retaining HITCH's physical robot and dexterous hand drives."""
     hand = current_hand()
-    if hand.name != "dex3":
-        raise ValueError("LocoManiLab integration requires WBC_HAND=dex3")
+    if hand.name not in ("dex3", "revo2"):
+        raise ValueError(f"LocoManiLab integration requires WBC_HAND in ('dex3', 'revo2'), got {hand.name!r}")
     initial = hand.rest(np.load(INITIAL_REFERENCE, allow_pickle=False)["qpos"][0])
     root = ET.fromstring(_model_xml(hand=hand, simulate=True))
     reference = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
@@ -74,7 +74,7 @@ def register_robot(path: Path, initial: np.ndarray) -> None:
     positions = dict(zip(JOINTS, initial[7:], strict=True))
     for joint in ET.parse(path).iter("joint"):
         name = joint.get("name")
-        if "_hand_" in name:
+        if name and "_hand_" in name:
             side, hand_joint = name.split("_", 1)
             positions[name] = hand.hold_target(side, hand_joint)
 
@@ -230,7 +230,7 @@ class NativeTask:
         np.savez(self.directory / "scene_reset.npz", qpos=self.data.qpos.copy(), qvel=self.data.qvel.copy())
         self.manifest = {
             "task": self.task_id, "native_env": self.spec["env"], "scene_id": self.spec["scene_id"],
-            "robot_variant": "HITCH G1 + Dex3", "controller": "external HITCH HEFT PD",
+            "robot_variant": f"HITCH G1 + {current_hand().name}", "controller": "external HITCH HEFT PD",
             "robot_initialization": "HITCH initial reference; native spawn XY/yaw and floor calibration",
             "physics_dt": float(self.model.opt.timestep), "control_freq": CONTROL_FREQ,
             "physics_configuration": "native benchmark", "hitch_original_physics_dt": 0.005,

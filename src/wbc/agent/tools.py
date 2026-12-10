@@ -83,7 +83,11 @@ def schemas() -> dict[str, dict]:
             "follow": _field(
                 "string", "how a hand without waypoints moves with the body", enum=["root", "world", "body"]
             ),
-            "grip": _field("string", "fingers after the in-place part", enum=["open", "closed"]),
+            "grip": _field(
+                "string",
+                "fingers after the in-place part",
+                enum=["open", "closed", "power", "pinch", "lateral"],
+            ),
         }
     )
     point = {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 2, "maxItems": 2}

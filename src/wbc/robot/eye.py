@@ -45,6 +45,16 @@ D435_WIDTH, D435_HEIGHT = 640, 360
 D435_HFOV_DEG = 69.4
 D435_FOCAL = (D435_WIDTH / 2) / np.tan(np.radians(D435_HFOV_DEG) / 2)
 D435_FOVY_DEG = float(np.degrees(2 * np.arctan((D435_HEIGHT / 2) / D435_FOCAL)))
+# Custom head shell (G1上盖.step / 711_Head_002_D.step) with Stereolabs ZED Mini fixed stereo camera.
+# Shell sits atop head_link (z=0.481..0.533 m, y_sym=0, front x~0.064 m); left optical center offset +baseline/2.
+# HD720 (1280x720) downsampled 2x -> 640x360 retains full 16:9 wide FOV (~90 deg H x ~58.7 deg V, 63 mm baseline).
+ZED_MINI_POS = np.array([0.064, 0.0315, 0.515])
+ZED_MINI_PITCH_DEG = 45.0
+ZED_MINI_WIDTH, ZED_MINI_HEIGHT = 640, 360
+ZED_MINI_HFOV_DEG = 90.0
+ZED_MINI_BASELINE_M = 0.063
+ZED_MINI_FOCAL = (ZED_MINI_WIDTH / 2) / np.tan(np.radians(ZED_MINI_HFOV_DEG) / 2)
+ZED_MINI_FOVY_DEG = float(np.degrees(2 * np.arctan((ZED_MINI_HEIGHT / 2) / ZED_MINI_FOCAL)))
 # MuJoCo camera axes in the camera's frame: image right is -y, image up is +z, the camera looks along +x
 _MUJOCO_AXES = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 OPTICAL_FROM_MUJOCO = np.diag([1.0, -1.0, -1.0])  # optical: x right, y down, z forward
@@ -59,6 +69,21 @@ def d435_mujoco_in_torso() -> tuple[np.ndarray, np.ndarray]:
 def d435_optical_in_torso() -> np.ndarray:
     """4x4 pose of the fixed built-in D435 optical frame (x right, y down, z forward) in torso_link."""
     position, rotation = d435_mujoco_in_torso()
+    pose = np.eye(4)
+    pose[:3, :3] = rotation @ OPTICAL_FROM_MUJOCO
+    pose[:3, 3] = position
+    return pose
+
+
+def zed_mini_mujoco_in_torso() -> tuple[np.ndarray, np.ndarray]:
+    """(position, rotation) of the fixed ZED Mini MuJoCo camera in torso_link (custom head shell)."""
+    rotation = Rotation.from_euler("y", ZED_MINI_PITCH_DEG, degrees=True).as_matrix() @ _MUJOCO_AXES
+    return ZED_MINI_POS.copy(), rotation
+
+
+def zed_mini_optical_in_torso() -> np.ndarray:
+    """4x4 pose of the fixed ZED Mini left optical frame (x right, y down, z forward) in torso_link."""
+    position, rotation = zed_mini_mujoco_in_torso()
     pose = np.eye(4)
     pose[:3, :3] = rotation @ OPTICAL_FROM_MUJOCO
     pose[:3, 3] = position

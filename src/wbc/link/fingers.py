@@ -9,7 +9,14 @@ from __future__ import annotations
 from wbc.core.layout import SIDES
 
 FILE = "hands.json"
-STATES = ("open", "closed")
+STATES = ("open", "closed", "power", "pinch", "lateral")
+
+
+def is_open(state: str | bool) -> bool:
+    """Whether a finger state means open (handles both legacy bool and named grasp primitives)."""
+    if isinstance(state, bool):
+        return not state
+    return state == "open"
 
 
 def all_open() -> dict[str, str]:

@@ -27,6 +27,7 @@ from wbc.core import target as targets
 from wbc.core.errors import UNCERTAIN, Cause, ErrorCode, WbcError, invalid
 from wbc.core.eye import Eye
 from wbc.core.hands import GRIP_S
+from wbc.link.fingers import STATES as FINGER_STATES
 from wbc.core.layout import FPS, JOINTS, SIDES
 from wbc.core.params import parse
 from wbc.core.request import Request, parse_request
@@ -410,8 +411,8 @@ class Session:
         must have fingers."""
         if current_hand().grip is None:
             raise invalid(f"the {current_hand().name} hands have no finger control")
-        if not fingers or not set(fingers) <= set(SIDES) or not set(fingers.values()) <= {"open", "closed"}:
-            raise invalid('fingers maps "left" and/or "right" to "open" or "closed"')
+        if not fingers or not set(fingers) <= set(SIDES) or not set(fingers.values()) <= set(FINGER_STATES):
+            raise invalid(f"fingers maps left/right to one of {list(FINGER_STATES)}")
         if not GRIP_S <= hold_s <= GRIP_S + 10.0:
             raise invalid(f"hold_s must be {GRIP_S}..{GRIP_S + 10.0} s")
         with self._command:

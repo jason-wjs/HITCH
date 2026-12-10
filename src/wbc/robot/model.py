@@ -192,10 +192,10 @@ def hold_fingers(model: mujoco.MjModel, data: mujoco.MjData, hand: Hand | None =
 
 
 def set_fingers(
-    model: mujoco.MjModel, data: mujoco.MjData, side: str, closed: bool, hand: Hand | None = None, joints=None
+    model: mujoco.MjModel, data: mujoco.MjData, side: str, closed: bool | str, hand: Hand | None = None, joints=None
 ) -> None:
-    """Command one hand's finger actuators open (its hold pose) or closed (its grip); ``joints`` limits the command
-    to some of them (see ``Hand.release``)."""
+    """Command one hand's finger actuators open (its hold pose) or to a grasp state (bool or preset name);
+    ``joints`` limits the command to some of them (see ``Hand.release``)."""
     hand = hand or current_hand()
     for joint in joints if joints is not None else {**hand.hold, **(hand.grip or {})}:
         actuator = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"{side}_{joint.removesuffix('_joint')}")

@@ -32,8 +32,15 @@ FOREARM = (
     "fingers is along the forearm axis toward the wrist end. The bare casing grips with lower friction than rubber, "
     "so squeeze a held object firmly inward with margin beyond its sides."
 )
-PROMPTS = {"rubber": RUBBER, "dex3": DEX3, "forearm": FOREARM}
-GRIPPING = frozenset({"dex3"})  # hands whose fingers a hand command can close (grip)
+REVO2 = (
+    "Both wrists carry BrainCo Revo2 five-finger dexterous hands (6 active DoFs each), held open unless a hand "
+    "command sets grip (open, closed/power, pinch, or lateral). A palm position is the centre of the inner palm face "
+    "(thumbs point toward +z, fingers extend along +x). Use 'pinch' for small precision objects between thumb and "
+    "index fingertip, 'power' (or 'closed') for enveloping bottles/handles/tools, 'lateral' for thin/flat objects, "
+    "and 'open' to release."
+)
+PROMPTS = {"rubber": RUBBER, "dex3": DEX3, "forearm": FOREARM, "revo2": REVO2}
+GRIPPING = frozenset({"dex3", "revo2"})  # hands whose fingers a hand command can close (grip)
 # The stand-still after a finger command, s: Dex3 fingers close in about 0.5 s, open thumb first in
 # 0.7 s. The session holds still at least this long; the agent's execute adds the request's wait_s to it.
 GRIP_S = 1.0
