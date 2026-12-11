@@ -50,6 +50,19 @@ class TaskSpec:
         }
     )
     robustness: dict = field(default_factory=lambda: {"mass_scale": [0.85, 1.15], "friction_scale": [0.85, 1.15]})
+    dr_policy: dict = field(
+        default_factory=lambda: {
+            "approach_landmark": "target",
+            "max_initial_bearing_deg": None,
+            "allow_out_of_fov_sweep": True,
+            "sweep_dir": 1,
+            "in_fov_dx_range": [-0.25, 0.35],
+            "in_fov_dy_range": [-0.30, 0.30],
+            "in_fov_yaw_range": [-42.0, 42.0],
+            "out_of_fov_bearing_sectors": [[-105.0, -80.0], [-75.0, -55.0], [55.0, 75.0], [80.0, 105.0]],
+            "max_pre_lockon_ratio": 0.55,
+        }
+    )
     schema_version: int = 2
     scene_config: dict | None = None
 
@@ -86,6 +99,7 @@ def load_task_spec(path: Path) -> TaskSpec:
         visibility_policy={**defaults.visibility_policy, **(raw.get("visibility_policy") or {})},
         pacing_policy={**defaults.pacing_policy, **(raw.get("pacing_policy") or {})},
         robustness={**defaults.robustness, **(raw.get("robustness") or {})},
+        dr_policy={**defaults.dr_policy, **(raw.get("dr_policy") or {})},
         scene_config=raw.get("scene_config"),
     )
 
@@ -98,6 +112,13 @@ LOCOMANILAB_CONTRACTS: dict[str, dict] = {
         "min_lift_m": 0.30,
         "hold_s": 1.0,
         "target_hint": "apple",
+        "dr_policy": {
+            "approach_landmark": "support_footprint",
+            "allow_out_of_fov_sweep": False,
+            "in_fov_dx_range": [0.0, 0.45],
+            "in_fov_dy_range": [-0.35, 0.35],
+            "in_fov_yaw_range": [-35.0, 60.0],
+        },
     },
     "IThorBedroomApproachDeskAndPutCanInBasket_scene329": {
         "lmc": {"L": "L2", "M": "M1", "C": "C1"},
@@ -129,18 +150,40 @@ LOCOMANILAB_CONTRACTS: dict[str, dict] = {
         "extra_instruction": "Pull the drawer open cleanly along its slide axis without losing balance.",
         "target_hint": "drawer",
         "is_articulated": True,
+        "dr_policy": {
+            "max_initial_bearing_deg": 25.0,
+            "allow_out_of_fov_sweep": False,
+            "in_fov_dx_range": [-0.12, 0.08],
+            "in_fov_dy_range": [-0.12, 0.12],
+            "in_fov_yaw_range": [-20.0, 40.0],
+        },
     },
     "IThorKitchenApproachDrawerAndOpen_scene13": {
         "lmc": {"L": "L2", "M": "M3", "C": "C0"},
         "extra_instruction": "Walk to the kitchen drawer and pull it open cleanly along its slide axis.",
         "target_hint": "drawer",
         "is_articulated": True,
+        "dr_policy": {
+            "approach_landmark": "target",
+            "allow_out_of_fov_sweep": True,
+            "sweep_dir": 1,
+            "in_fov_dx_range": [-0.25, 0.40],
+            "in_fov_dy_range": [-0.35, 0.35],
+            "in_fov_yaw_range": [-42.0, 42.0],
+        },
     },
     "IThorKitchenCloseDrawer_scene13": {
         "lmc": {"L": "L1", "M": "M3", "C": "C0"},
         "extra_instruction": "Push the open kitchen drawer cleanly shut along its slide axis and hold steady.",
         "target_hint": "drawer",
         "is_articulated": True,
+        "dr_policy": {
+            "max_initial_bearing_deg": 25.0,
+            "allow_out_of_fov_sweep": False,
+            "in_fov_dx_range": [-0.12, 0.08],
+            "in_fov_dy_range": [-0.12, 0.12],
+            "in_fov_yaw_range": [-20.0, 40.0],
+        },
     },
     "IThorKitchenApproachDrawerAndClose_scene13": {
         "lmc": {"L": "L2", "M": "M3", "C": "C0"},
@@ -153,6 +196,13 @@ LOCOMANILAB_CONTRACTS: dict[str, dict] = {
         "extra_instruction": "Push the open bedside drawer cleanly shut along its slide axis and hold steady.",
         "target_hint": "drawer",
         "is_articulated": True,
+        "dr_policy": {
+            "max_initial_bearing_deg": 25.0,
+            "allow_out_of_fov_sweep": False,
+            "in_fov_dx_range": [-0.12, 0.08],
+            "in_fov_dy_range": [-0.12, 0.12],
+            "in_fov_yaw_range": [-20.0, 40.0],
+        },
     },
     "IThorKitchenApproachCabinetAndOpen_scene13": {
         "lmc": {"L": "L2", "M": "M3", "C": "C0"},
@@ -184,6 +234,7 @@ def from_scene_spec(scene_spec: dict) -> TaskSpec:
         defaults = TaskSpec(task_id="", lmc={}, instruction="", objects={}, goal={})
         raw["visibility_policy"] = {**defaults.visibility_policy, **(raw.get("visibility_policy") or {})}
         raw["pacing_policy"] = {**defaults.pacing_policy, **(raw.get("pacing_policy") or {})}
+        raw["dr_policy"] = {**defaults.dr_policy, **(raw.get("dr_policy") or {})}
         return TaskSpec(**raw)
     kind = scene_spec.get("kind", "unknown")
     base_instruction = (scene_spec.get("task") or {}).get("instruction", "")
@@ -192,6 +243,12 @@ def from_scene_spec(scene_spec: dict) -> TaskSpec:
     if kind == "locomanilab":
         btask = scene_spec.get("benchmark_task", "locomanilab")
         contract = LOCOMANILAB_CONTRACTS.get(btask, {})
+        defaults = TaskSpec(task_id="", lmc={}, instruction="", objects={}, goal={})
+        contract_dr = dict(contract.get("dr_policy") or {})
+        dr_policy = {**defaults.dr_policy, **contract_dr}
+        if "in front of you" in base_instruction.lower() and "max_initial_bearing_deg" not in contract_dr:
+            dr_policy["max_initial_bearing_deg"] = 25.0
+            dr_policy["allow_out_of_fov_sweep"] = False
         instruction = base_instruction
         if contract.get("extra_instruction") and contract["extra_instruction"] not in instruction:
             instruction = f"{instruction.rstrip('.')}. {contract['extra_instruction']}"
@@ -211,6 +268,7 @@ def from_scene_spec(scene_spec: dict) -> TaskSpec:
                 "hold_s": contract.get("hold_s", 1.0),
                 "is_articulated": bool(contract.get("is_articulated", False)),
             },
+            dr_policy=dr_policy,
         )
 
     item = ts.get("item", "")

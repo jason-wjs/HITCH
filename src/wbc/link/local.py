@@ -58,6 +58,10 @@ def start_simulator(directory: Path, target: str, timeout: float):
         command += ["--benchmark-task", options["task"]]
         if options.get("episode"):
             command += ["--episode", options["episode"]]
+        if options.get("spawn_dx"):
+            command += ["--spawn-dx", options["spawn_dx"]]
+        if options.get("spawn_dy"):
+            command += ["--spawn-dy", options["spawn_dy"]]
         if options.get("spawn_yaw_deg"):
             command += ["--spawn-yaw-deg", options["spawn_yaw_deg"]]
         if options.get("ignore_step_budget") in ("1", "true"):

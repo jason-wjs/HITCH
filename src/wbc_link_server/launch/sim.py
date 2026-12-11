@@ -263,6 +263,8 @@ def start_locomanilab(stack, args, directory, state_port, command_port):
             "--seed",
             args.seed,
             *(["--episode", args.episode] if getattr(args, "episode", 0) else []),
+            *(["--spawn-dx", args.spawn_dx] if getattr(args, "spawn_dx", 0.0) else []),
+            *(["--spawn-dy", args.spawn_dy] if getattr(args, "spawn_dy", 0.0) else []),
             *(["--spawn-yaw-deg", args.spawn_yaw_deg] if getattr(args, "spawn_yaw_deg", 0.0) else []),
             *(["--ignore-step-budget"] if getattr(args, "ignore_step_budget", False) else []),
             python=python,
@@ -327,6 +329,8 @@ def main() -> None:
     p.add_argument("--scene", default="flat")
     p.add_argument("--benchmark-task", help="exact native LocoManiLab task ID")
     p.add_argument("--episode", type=int, default=0, help="native LocoManiLab episode jitter index")
+    p.add_argument("--spawn-dx", type=float, default=0.0, help="optional local forward/back spawn offset (m)")
+    p.add_argument("--spawn-dy", type=float, default=0.0, help="optional local lateral spawn offset (m)")
     p.add_argument("--spawn-yaw-deg", type=float, default=0.0, help="optional yaw offset (deg) for view-aware expansion")
     p.add_argument(
         "--ignore-step-budget",

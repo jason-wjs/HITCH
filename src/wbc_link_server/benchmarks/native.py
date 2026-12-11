@@ -194,6 +194,8 @@ class NativeTask:
         seed: int = 0,
         episode: int = 0,
         *,
+        spawn_dx: float = 0.0,
+        spawn_dy: float = 0.0,
         spawn_yaw_deg: float = 0.0,
         ignore_step_budget: bool = False,
     ):
@@ -202,6 +204,8 @@ class NativeTask:
 
         self.directory = Path(directory)
         self.task_id, self.seed, self.episode = task_id, seed, episode
+        self.spawn_dx = float(spawn_dx)
+        self.spawn_dy = float(spawn_dy)
         self.spawn_yaw_deg = float(spawn_yaw_deg)
         self.ignore_step_budget = bool(ignore_step_budget)
         table = yaml.safe_load((SOURCES / "LocoManiLab/src/locomanilab/benchmark/tasks.yaml").read_text())
@@ -227,14 +231,20 @@ class NativeTask:
         root = self.model.joint(PREFIX + "floating_base_joint").id
         self.root_qadr = int(self.model.jnt_qposadr[root])
         self.root_vadr = int(self.model.jnt_dofadr[root])
-        if self.spawn_yaw_deg != 0.0:
+        if self.spawn_dx != 0.0 or self.spawn_dy != 0.0 or self.spawn_yaw_deg != 0.0:
             from scipy.spatial.transform import Rotation
 
             q_orig = self.data.qpos[self.root_qadr + 3 : self.root_qadr + 7].copy()
-            rot = Rotation.from_euler("z", self.spawn_yaw_deg, degrees=True) * Rotation.from_quat(
-                q_orig, scalar_first=True
-            )
-            self.data.qpos[self.root_qadr + 3 : self.root_qadr + 7] = rot.as_quat(scalar_first=True)
+            r_orig = Rotation.from_quat(q_orig, scalar_first=True)
+            if self.spawn_dx != 0.0 or self.spawn_dy != 0.0:
+                fwd = r_orig.as_matrix()[:, 0]
+                yaw0 = float(np.arctan2(fwd[1], fwd[0]))
+                c, s = float(np.cos(yaw0)), float(np.sin(yaw0))
+                self.data.qpos[self.root_qadr] += c * self.spawn_dx - s * self.spawn_dy
+                self.data.qpos[self.root_qadr + 1] += s * self.spawn_dx + c * self.spawn_dy
+            if self.spawn_yaw_deg != 0.0:
+                rot = Rotation.from_euler("z", self.spawn_yaw_deg, degrees=True) * r_orig
+                self.data.qpos[self.root_qadr + 3 : self.root_qadr + 7] = rot.as_quat(scalar_first=True)
             mujoco.mj_forward(self.model, self.data)
         self.initial = np.r_[self.data.qpos[self.root_qadr:self.root_qadr + 7], self.data.qpos[self.qadr]]
         self.started_at = float(self.data.time)
@@ -253,6 +263,7 @@ class NativeTask:
             "physics_configuration": "native benchmark", "hitch_original_physics_dt": 0.005,
             "max_steps": self.spec["max_steps"], "genuine_min_steps": self.spec["genuine_min_steps"],
             "ignore_step_budget": self.ignore_step_budget,
+            "spawn_dx": self.spawn_dx, "spawn_dy": self.spawn_dy, "spawn_yaw_deg": self.spawn_yaw_deg,
             "scene_seed": self.spec["scene_seed"], "seed": self.seed,
             "reset_jitter": self.spec["reset_jitter"], "reset_object_jitter": self.spec["reset_object_jitter"],
             "jitter_seed": self.spec["jitter_seed"] + self.episode,

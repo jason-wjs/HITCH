@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from wbc.coding.broker import RobotBroker
+from wbc.dev.causal_dr import parse_strict_sweep_dir
 from wbc.dev.oracle import SceneOracle
 
 
@@ -63,14 +64,23 @@ class SemiPrivilegedEnv:
         *,
         turn_actor: str = "semi_privileged_teacher",
         tool_surface: str = "privileged_teacher",
+        sweep_dir: int = 1,
+        approach_landmark: str = "target",
+        allow_out_of_fov_sweep: bool = True,
     ):
+        eff_sweep = parse_strict_sweep_dir(sweep_dir, allow_none=False)
+        assert eff_sweep is not None
         self.broker = broker
         self.oracle = oracle
         self.turn_actor = turn_actor
         self.tool_surface = tool_surface
+        self.sweep_dir = eff_sweep
+        self.approach_landmark = str(approach_landmark)
+        self.allow_out_of_fov_sweep = bool(allow_out_of_fov_sweep)
         self.broker.set_provenance(turn_actor=turn_actor, tool_surface=tool_surface, stage_id="init")
         self.last_obs: dict = {}
         self.obs_id: str = ""
+        self.obs_times: dict[str, float] = {}
         self.stage_trace: list[dict] = []
         self.observe(stage_id="init")
 
@@ -106,12 +116,26 @@ class SemiPrivilegedEnv:
             return self.oracle.world_to_obs(rp["palms_world"][side], obs_height_m=self._obs_height_m())
         return np.array([0.22, 0.20 if side == "left" else -0.20, 0.85], dtype=float)
 
+    def _record_obs_time(self, obs_id: str) -> None:
+        if obs_id and hasattr(self.oracle, "sync"):
+            self.obs_times[obs_id] = float(self.oracle.sync())
+
+    @staticmethod
+    def _redact_blind_visibility(vis: dict) -> dict:
+        if vis.get("visible"):
+            return vis
+        out: dict[str, Any] = {"visible": False}
+        if "mode" in vis:
+            out["mode"] = vis["mode"]
+        return out
+
     def observe(self, *, stage_id: str | None = None) -> dict:
         if stage_id is not None:
             self.set_stage(stage_id)
         res = self.broker.dispatch({"op": "observe", "args": {}})
         self.last_obs = res
         self.obs_id = str(res["observation_id"])
+        self._record_obs_time(self.obs_id)
         return res
 
     def execute(self, request: dict, *, stage_id: str | None = None, recovery_trigger: str | None = None) -> dict:
@@ -122,6 +146,7 @@ class SemiPrivilegedEnv:
         res = self.broker.dispatch({"op": "execute", "args": {"request": request, "observation_id": self.obs_id}})
         self.last_obs = res
         self.obs_id = str(res["observation_id"])
+        self._record_obs_time(self.obs_id)
         self.stage_trace.append(
             {
                 "stage_id": self.broker.provenance.get("stage_id"),
@@ -171,6 +196,55 @@ class SemiPrivilegedEnv:
             cmd_r["grip"] = "open"
         return self.execute({"hands": {"left": cmd_l, "right": cmd_r}}, stage_id=stage_id)
 
+    def visual_sweep(
+        self,
+        role: str,
+        *,
+        mode: str = "target",
+        step_deg: int = 40,
+        max_turns: int = 9,
+        keep_hand_side: str | None = None,
+        stage_id: str | None = None,
+    ) -> dict:
+        """Deterministic causal visual sweep in fixed ``sweep_dir`` without reading bearing or obs_pt."""
+        stage = stage_id or f"visual_sweep:{role}"
+        lm_vis = self.oracle.query_landmark_visibility(role, mode=mode)
+        turns = 0
+        tucked = False
+        turn_step = int(self.sweep_dir * abs(int(step_deg)))
+        while not lm_vis["visible"] and not self.is_terminal() and turns < int(max_turns):
+            req: dict[str, Any] = {
+                "walk": {"target": [0.0, 0.0], "turn_deg": turn_step},
+                "torso": {"pitch_deg": 0, "yaw_deg": 0},
+            }
+            if keep_hand_side:
+                req["hands"] = {keep_hand_side: {"follow": "root"}}
+            res = self.execute(req, stage_id=stage, recovery_trigger="causal_visual_sweep")
+            turns += 1
+            if not res.get("moved") and keep_hand_side and not tucked and not self.is_terminal():
+                tucked = True
+                ys = 1.0 if keep_hand_side == "left" else -1.0
+                p0 = self._palm_obs(keep_hand_side)
+                tuck = [0.24, round(ys * 0.18, 3), round(float(np.clip(p0[2], 0.84, 0.98)), 3)]
+                wps_tuck = retime_waypoints(p0, [{"position": tuck}], ref_speed_m_s=0.28, min_dur_s=0.6)
+                self.execute(
+                    {
+                        "hands": {keep_hand_side: {"waypoints": wps_tuck}},
+                        "torso": {"pitch_deg": 0, "yaw_deg": 0},
+                        "body_duration_s": 0.8,
+                    },
+                    stage_id=stage,
+                    recovery_trigger="tuck_hand_before_turn",
+                )
+            lm_vis = self.oracle.query_landmark_visibility(role, mode=mode)
+        return {
+            "ok": bool(lm_vis["visible"]),
+            "visible": bool(lm_vis["visible"]),
+            "visibility": self._redact_blind_visibility(lm_vis),
+            "turns": turns,
+            "sweep_dir": self.sweep_dir,
+        }
+
     # ------------------------------------------------------------------ 6 general primitives
     def approach_and_look(
         self,
@@ -188,10 +262,34 @@ class SemiPrivilegedEnv:
         """Primitive 1: Walk to a reachable stand pose facing ``role`` and actively verify ZED Mini visibility."""
         stage = stage_id or f"approach_look:{role}"
         self.set_stage(stage)
+        lm_mode = self.approach_landmark if (not is_articulated and keep_hand_side is None) else "target"
 
         for step_i in range(max_steps):
             if self.is_terminal():
                 break
+            lm_vis = self.oracle.query_landmark_visibility(role, mode=lm_mode)
+            if not lm_vis["visible"]:
+                if not self.allow_out_of_fov_sweep:
+                    return {
+                        "ok": False,
+                        "visibility": self._redact_blind_visibility(lm_vis),
+                        "steps": step_i,
+                        "reason": "landmark_out_of_fov_disallowed",
+                    }
+                sw = self.visual_sweep(
+                    role,
+                    mode=lm_mode,
+                    keep_hand_side=keep_hand_side,
+                    stage_id=f"visual_sweep:{role}",
+                )
+                if not sw["visible"] or self.is_terminal():
+                    return {
+                        "ok": False,
+                        "visibility": self._redact_blind_visibility(sw["visibility"]),
+                        "steps": step_i + sw["turns"],
+                        "reason": "visual_sweep_exhausted",
+                    }
+
             info = (
                 self.oracle.query_articulated(role, obs_height_m=self._obs_height_m())
                 if is_articulated
@@ -226,10 +324,10 @@ class SemiPrivilegedEnv:
                     self.execute(req, stage_id=stage)
                 return {"ok": True, "visibility": self.oracle.query_visibility(role), "geometry": info, "steps": step_i}
 
-            # If target is behind or far off-axis (> 40 deg), turn cleanly in <=45 deg chunks to keep yaw gyro < 150 deg/s
+            # If target is far off-axis (> 40 deg), turn cleanly in <=40 deg chunks to keep yaw gyro < 150 deg/s
             if abs(bearing) > 40.0:
                 trig = "target_out_of_fov" if not vis["visible"] else None
-                turn_step = max(-45, min(45, int(round(bearing))))
+                turn_step = max(-40, min(40, int(round(bearing))))
                 req = {
                     "walk": {"target": [0.0, 0.0], "turn_deg": turn_step},
                     "torso": {"pitch_deg": 0, "yaw_deg": 0},
@@ -274,28 +372,37 @@ class SemiPrivilegedEnv:
                     req_retry["hands"] = {keep_hand_side: {"follow": "root"}}
                 self.execute(req_retry, stage_id=stage, recovery_trigger="walk_refused_retry")
 
-        # Active head/torso gaze refinement if target is still outside ZED Mini FOV (e.g. very close/low)
+        # Recheck landmark immediately before end-of-loop reacquisition; never branch on fresh oracle geometry while blind.
+        lm_vis_end = self.oracle.query_landmark_visibility(role, mode=lm_mode)
+        if not lm_vis_end["visible"] and not self.is_terminal():
+            if not self.allow_out_of_fov_sweep:
+                return {
+                    "ok": False,
+                    "visibility": self._redact_blind_visibility(lm_vis_end),
+                    "steps": max_steps,
+                    "reason": "landmark_out_of_fov_disallowed",
+                }
+            sw_end = self.visual_sweep(
+                role,
+                mode=lm_mode,
+                keep_hand_side=keep_hand_side,
+                stage_id=f"visual_sweep:{role}:reacquire",
+            )
+            if not sw_end["visible"] or self.is_terminal():
+                return {
+                    "ok": False,
+                    "visibility": self._redact_blind_visibility(sw_end["visibility"]),
+                    "steps": max_steps + sw_end["turns"],
+                    "reason": "visual_sweep_exhausted",
+                }
         vis = self.oracle.query_visibility(role)
         if not vis["visible"] and not self.is_terminal():
-            info = (
-                self.oracle.query_articulated(role, obs_height_m=self._obs_height_m())
-                if is_articulated
-                else self.oracle.query_object_geometry(role, obs_height_m=self._obs_height_m())
-            )
-            obs_pt = np.asarray(info["handle_obs"] if is_articulated else info["center_obs"], dtype=float)
-            # If too close (<0.32 m) or low, back up slightly or pitch torso forward to put it in ZED's 45-deg view
-            if obs_pt[0] < 0.35:
-                req = {"walk": {"target": [-0.18, 0.0], "turn_deg": 0}}
-                if keep_hand_side:
-                    req["hands"] = {keep_hand_side: {"follow": "root"}}
-                self.execute(req, stage_id=stage, recovery_trigger="too_close_reobserve")
-            elif obs_pt[2] < 0.72:
-                req = {"torso": {"pitch_deg": 15, "yaw_deg": 0}, "body_duration_s": 1.0}
-                if keep_hand_side:
-                    req["hands"] = {keep_hand_side: {"follow": "root"}}
-                self.execute(req, stage_id=stage, recovery_trigger="low_target_reobserve")
+            req = {"torso": {"pitch_deg": 15, "yaw_deg": 0}, "body_duration_s": 1.0}
+            if keep_hand_side:
+                req["hands"] = {keep_hand_side: {"follow": "root"}}
+            self.execute(req, stage_id=stage, recovery_trigger="fixed_gaze_reobserve")
             vis = self.oracle.query_visibility(role)
-        return {"ok": bool(vis["visible"]), "visibility": vis, "steps": max_steps}
+        return {"ok": bool(vis["visible"]), "visibility": self._redact_blind_visibility(vis), "steps": max_steps}
 
     def grasp_aligned(
         self,

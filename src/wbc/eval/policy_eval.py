@@ -410,6 +410,8 @@ def run_closed_loop_episode(
     *,
     seed: int = 0,
     episode: int = 0,
+    spawn_dx: float = 0.0,
+    spawn_dy: float = 0.0,
     spawn_yaw_deg: float = 0.0,
     hand_name: str = "revo2",
     camera_profile: str = "zed_mini",
@@ -442,6 +444,8 @@ def run_closed_loop_episode(
                 sim_dir,
                 seed=seed,
                 episode=episode,
+                spawn_dx=spawn_dx,
+                spawn_dy=spawn_dy,
                 spawn_yaw_deg=spawn_yaw_deg,
                 ignore_step_budget=ignore_step_budget,
             )
@@ -586,6 +590,8 @@ def run_closed_loop_episode(
         "task": task_id,
         "seed": seed,
         "episode": episode,
+        "spawn_dx": spawn_dx,
+        "spawn_dy": spawn_dy,
         "spawn_yaw_deg": spawn_yaw_deg,
         "hand": hand_name,
         "camera": camera_profile,
@@ -611,6 +617,8 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--episode", type=int, default=0)
+    p.add_argument("--spawn-dx", type=float, default=0.0)
+    p.add_argument("--spawn-dy", type=float, default=0.0)
     p.add_argument("--spawn-yaw-deg", type=float, default=0.0)
     p.add_argument("--hand", default="revo2")
     p.add_argument("--camera", default="zed_mini")
@@ -647,6 +655,8 @@ def main() -> None:
         args.out_dir,
         seed=args.seed,
         episode=args.episode,
+        spawn_dx=args.spawn_dx,
+        spawn_dy=args.spawn_dy,
         spawn_yaw_deg=args.spawn_yaw_deg,
         hand_name=args.hand,
         camera_profile=args.camera,

@@ -17,6 +17,7 @@ import numpy as np
 
 from wbc.core.frames import heading
 from wbc.core.layout import SIDES
+from wbc.dev.causal_dr import check_landmark_visibility, support_column_geoms
 from wbc.eval.verifier import (
     _camera_params,
     _geom_half_extents,
@@ -55,8 +56,20 @@ class SceneOracle:
             for mode in ("finger_pad", "palm", "forearm"):
                 gids.update(self.hand.effector_geoms(self.model, side, mode))
             self._allowed_geoms[side] = sorted(gids)
+        self._support_col_cache: dict[int, set[int]] = {}
+        self.last_frame = 0
         self.last_time = 0.0
         self.sync()
+
+    def current_stamp(self, retries: int = 30) -> tuple[int, float]:
+        """Return the freshest seqlock-consistent ``(frame, sim_time)`` without mutating ``self.data``."""
+        for _ in range(retries):
+            try:
+                row = self.ring.latest()
+                return int(row["frame"]), float(row["time"])
+            except ValueError:
+                time.sleep(0.01)
+        raise RuntimeError(f"could not read consistent frame from {self.ring.path}")
 
     def sync(self, retries: int = 30) -> float:
         """Load the freshest seqlock-consistent ``qpos`` from ``FrameRing`` and update kinematics."""
@@ -65,6 +78,7 @@ class SceneOracle:
                 row = self.ring.latest()
                 self.data.qpos[:] = row["qpos"]
                 self.data.qvel[:] = row["qvel"]
+                self.last_frame = int(row["frame"])
                 self.last_time = float(row["time"])
                 mujoco.mj_kinematics(self.model, self.data)
                 return self.last_time
@@ -400,6 +414,29 @@ class SceneOracle:
             "u_norm": round(u_norm, 3) if u_norm is not None else None,
             "v_norm": round(v_norm, 3) if v_norm is not None else None,
         }
+
+    def query_landmark_visibility(self, role: str, *, mode: str = "target", **kwargs) -> dict:
+        """Check ego-camera visibility of ``role`` (or its ``support_footprint``) with cached support column geoms."""
+        self.sync()
+        gid = self.resolve_geom(role)
+        target_geom_set = set(resolve_target_geoms(self.model, gid, self.targets, role))
+        col_gids = None
+        if mode == "support_footprint":
+            col_gids = self._support_col_cache.get(gid)
+            if col_gids is None:
+                tpos = np.mean([self.data.geom_xpos[g] for g in sorted(target_geom_set)], axis=0)
+                col_gids = support_column_geoms(self.model, self.data, tpos, exclude_gids=target_geom_set)
+                self._support_col_cache[gid] = col_gids
+        return check_landmark_visibility(
+            self.model,
+            self.data,
+            gid,
+            target_geom_set,
+            self.camera_profile,
+            mode=mode,
+            col_gids_cache=col_gids,
+            **kwargs,
+        )
 
     def query_contact(self, role: str, side: str | None = None) -> float:
         """Minimum distance (m) from allowed effector geoms to all semantic collision geoms of ``role``."""

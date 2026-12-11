@@ -9,6 +9,7 @@ Produces a structured ``verdict.json`` that independently gates:
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import mujoco
@@ -696,6 +697,660 @@ def _evaluate_robustness(
     return {"passed": rate >= 0.75, "robust_pass_rate": round(rate, 3), "samples": results}
 
 
+def _has_floating_base(model: mujoco.MjModel) -> bool:
+    for name in ("robot0_floating_base_joint", "floating_base_joint"):
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name) >= 0:
+            return True
+    for bname in ("robot0_pelvis", "pelvis"):
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, bname)
+        if bid >= 0 and model.body_jntnum[bid] > 0:
+            jid = int(model.body_jntadr[bid])
+            if int(model.jnt_type[jid]) == int(mujoco.mjtJoint.mjJNT_FREE):
+                return True
+    return False
+
+
+def evaluate_semantic_and_causal_prefix(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    qpos_log: np.ndarray,
+    time: np.ndarray,
+    target_gid: int | None,
+    target_geom_set: set[int] | None,
+    cam_id: str | None,
+    spec: TaskSpec,
+    *,
+    episode_dir: Path | None = None,
+    ep_meta: dict | None = None,
+    sim_dir: Path | None = None,
+) -> tuple[dict, dict]:
+    """Evaluate ``v_semantic`` (initial instruction-pose compliance) and ``v_causal_prefix`` (no blind oracle leakage)."""
+    from wbc.dev.causal_dr import check_landmark_visibility, parse_strict_sweep_dir, support_column_geoms
+
+    dr_policy = dict(spec.dr_policy or {})
+    approach_landmark = str(dr_policy.get("approach_landmark", "target"))
+    max_bearing = dr_policy.get("max_initial_bearing_deg")
+    allow_sweep = bool(dr_policy.get("allow_out_of_fov_sweep", True))
+    meta = ep_meta or {}
+    conflicting_sweep_dir = False
+    try:
+        parsed_policy_sweep = parse_strict_sweep_dir(dr_policy.get("sweep_dir", 1), allow_none=False)
+        assert parsed_policy_sweep is not None
+        sweep_dir = parsed_policy_sweep
+    except ValueError:
+        sweep_dir = 1
+        conflicting_sweep_dir = True
+    try:
+        parsed_meta_sweep = parse_strict_sweep_dir(meta.get("sweep_dir"), allow_none=True)
+    except ValueError:
+        conflicting_sweep_dir = True
+    else:
+        if parsed_meta_sweep is not None and parsed_meta_sweep != sweep_dir:
+            conflicting_sweep_dir = True
+    max_pre_lockon_ratio = float(dr_policy.get("max_pre_lockon_ratio", 0.55))
+    dr_mode = meta.get("dr_mode")
+
+    n = len(qpos_log)
+    if target_gid is None or n == 0:
+        v_sem = {
+            "passed": False,
+            "unresolved_target": True,
+            "initial_bearing_deg": None,
+            "initial_dist_xy_m": None,
+            "initial_landmark_visible": False,
+            "approach_landmark": approach_landmark,
+            "max_initial_bearing_deg": float(max_bearing) if max_bearing is not None else None,
+            "dr_mode": dr_mode,
+            "violations": ["v_semantic:target_geom_unresolved"],
+        }
+        v_cau = {
+            "passed": False,
+            "unresolved_target": True,
+            "started_out_of_fov": False,
+            "first_visible_idx": None,
+            "pre_lockon_s": 0.0,
+            "pre_lockon_ratio": 0.0,
+            "sweep_dir": sweep_dir,
+            "observed_turn_dir": 0,
+            "net_pre_lockon_dyaw_deg": 0.0,
+            "max_pre_lockon_xy_disp_m": 0.0,
+            "first_turn_deg": None,
+            "first_walk_target": None,
+            "sign_matches_oracle_bearing": None,
+            "violations": ["v_causal:target_geom_unresolved"],
+        }
+        return v_sem, v_cau
+
+    tset = (
+        {int(g) for g in target_geom_set}
+        if target_geom_set
+        else set(resolve_target_geoms(model, int(target_gid)))
+    )
+
+    data.qpos[:] = qpos_log[0]
+    mujoco.mj_kinematics(model, data)
+    col_gids_cache = None
+    if approach_landmark == "support_footprint":
+        tpos0 = np.mean([data.geom_xpos[g] for g in sorted(tset)], axis=0)
+        col_gids_cache = support_column_geoms(model, data, tpos0, exclude_gids=tset)
+
+    vis0 = check_landmark_visibility(
+        model,
+        data,
+        int(target_gid),
+        tset,
+        cam_id,
+        mode=approach_landmark,
+        col_gids_cache=col_gids_cache,
+    )
+    initial_bearing_deg = float(vis0["bearing_deg"])
+    initial_dist_xy_m = float(vis0["dist_xy_m"])
+    initial_landmark_visible = bool(vis0["visible"])
+
+    sem_violations: list[str] = []
+    if max_bearing is not None and (abs(initial_bearing_deg) > float(max_bearing) or not initial_landmark_visible):
+        sem_violations.append("v_semantic:initial_bearing_or_visibility_exceeded")
+    if dr_mode == "in_fov" and not initial_landmark_visible:
+        sem_violations.append("v_semantic:in_fov_mode_started_blind")
+    if dr_mode == "out_of_fov" and initial_landmark_visible:
+        sem_violations.append("v_semantic:out_of_fov_mode_started_visible")
+
+    v_semantic = {
+        "passed": len(sem_violations) == 0,
+        "initial_bearing_deg": round(initial_bearing_deg, 2),
+        "initial_dist_xy_m": round(initial_dist_xy_m, 3),
+        "initial_landmark_visible": initial_landmark_visible,
+        "approach_landmark": approach_landmark,
+        "max_initial_bearing_deg": float(max_bearing) if max_bearing is not None else None,
+        "dr_mode": dr_mode,
+        "violations": sem_violations,
+    }
+
+    # Coalesce only equal-time, equal-pose consecutive rows; reject negative, nonfinite, backward, or stalled moving clocks.
+    orig_time = np.asarray(time, dtype=float)
+    time_valid = len(orig_time) == n and bool(np.all(np.isfinite(orig_time))) and bool(np.all(orig_time >= -1e-9))
+    stalled_clock = not time_valid
+    keep_indices = [0]
+    if time_valid:
+        for i in range(1, n):
+            dt_i = float(orig_time[i] - orig_time[i - 1])
+            pose_changed = bool(np.max(np.abs(qpos_log[i] - qpos_log[i - 1])) > 1e-4)
+            if dt_i < -1e-9:
+                stalled_clock = True
+                keep_indices.append(i)
+            elif abs(dt_i) <= 1e-9:
+                if pose_changed:
+                    stalled_clock = True
+                    keep_indices.append(i)
+            else:
+                keep_indices.append(i)
+    else:
+        keep_indices = list(range(n))
+
+    if initial_landmark_visible:
+        base_viols: list[str] = []
+        if conflicting_sweep_dir:
+            base_viols.append("v_causal:conflicting_sweep_dir")
+        if stalled_clock:
+            base_viols.append("v_causal:stalled_or_nonmonotonic_clock")
+        v_causal = {
+            "passed": len(base_viols) == 0,
+            "started_out_of_fov": False,
+            "first_visible_idx": 0,
+            "pre_lockon_s": 0.0,
+            "pre_lockon_ratio": 0.0,
+            "sweep_dir": sweep_dir,
+            "observed_turn_dir": 0,
+            "net_pre_lockon_dyaw_deg": 0.0,
+            "max_pre_lockon_xy_disp_m": 0.0,
+            "first_turn_deg": None,
+            "first_walk_target": None,
+            "request_alignment": "not_applicable",
+            "sign_matches_oracle_bearing": None,
+            "violations": base_viols,
+        }
+        return v_semantic, v_causal
+
+    q_eff = qpos_log[keep_indices]
+    t_eff = orig_time[keep_indices] if time_valid else np.zeros(len(q_eff), dtype=float)
+    n_eff = len(q_eff)
+
+    orig_vis_cache: dict[int, bool] = {0: initial_landmark_visible}
+
+    def _vis_at_orig(idx: int) -> bool:
+        if idx not in orig_vis_cache:
+            data.qpos[:] = qpos_log[idx]
+            mujoco.mj_kinematics(model, data)
+            orig_vis_cache[idx] = bool(
+                check_landmark_visibility(
+                    model,
+                    data,
+                    int(target_gid),
+                    tset,
+                    cam_id,
+                    mode=approach_landmark,
+                    col_gids_cache=col_gids_cache,
+                )["visible"]
+            )
+        return orig_vis_cache[idx]
+
+    # Parse append-only robot.jsonl once (prefer camera_frame from session observation.json, then broker obs_frame, then ep_meta).
+    exec_requests: list[tuple[int | None, str | None, dict]] = []
+    exec_durs: dict[int, float | None] = {}
+    exec_out_obs: dict[int, str] = {}
+    exec_moved: dict[int, bool] = {}
+    captured_obs_events: list[tuple[int, str]] = []
+    captured_obs_order: list[str] = []
+    failed_obs_ids: set[str] = set()
+    session_obs_frames: dict[str, int | None] = {}
+    broker_obs_frames: dict[str, int | None] = {}
+    broker_obs_times: dict[str, float | None] = {}
+    req_ops: dict[int, str] = {}
+    session_obs_dir: Path | None = None
+    if sim_dir is not None:
+        cand_obs_dir = Path(sim_dir).resolve().parent.parent / "observations"
+        if cand_obs_dir.is_dir():
+            session_obs_dir = cand_obs_dir
+
+    def _load_session_obs_frame(oid: str) -> None:
+        if session_obs_dir is None or oid in session_obs_frames:
+            return
+        obs_path = session_obs_dir / oid / "observation.json"
+        if not obs_path.is_file():
+            session_obs_frames[oid] = None
+            failed_obs_ids.add(oid)
+            return
+        try:
+            obs_doc = json.loads(obs_path.read_text())
+        except Exception:
+            session_obs_frames[oid] = None
+            failed_obs_ids.add(oid)
+            return
+        cf = obs_doc.get("camera_frame")
+        if not isinstance(cf, bool) and isinstance(cf, (int, np.integer)) and 0 <= int(cf) <= n:
+            cf_i = int(cf)
+            # Rendered FrameRing camera_frame F maps to 0-based physics_log row F - 1 for F > 0.
+            session_obs_frames[oid] = cf_i - 1 if cf_i > 0 else 0
+        else:
+            session_obs_frames[oid] = None
+            failed_obs_ids.add(oid)
+        if obs_doc.get("vision_error") or not (session_obs_dir / oid / "rgb.png").is_file():
+            failed_obs_ids.add(oid)
+
+    if episode_dir is not None:
+        rlog = Path(episode_dir) / "robot.jsonl"
+        if rlog.is_file():
+            for line in rlog.read_text().splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                ev = row.get("event")
+                seq = row.get("sequence")
+                seq_int = int(seq) if (seq is not None and not isinstance(seq, bool)) else None
+                if ev == "request":
+                    payload = row.get("payload") or {}
+                    pop = payload.get("op")
+                    if seq_int is not None and isinstance(pop, str):
+                        req_ops[seq_int] = pop
+                    if pop == "execute":
+                        args_d = payload.get("args") or {}
+                        req_body = args_d.get("request") or {}
+                        obs_in = args_d.get("observation_id")
+                        if isinstance(req_body, dict):
+                            exec_requests.append((seq_int, str(obs_in) if obs_in else None, req_body))
+                elif ev == "result" and seq_int is not None:
+                    res_obj = row.get("result") or {}
+                    data_obj = res_obj.get("data") or {}
+                    calls = data_obj.get("calls") or []
+                    exec_moved[seq_int] = bool(res_obj.get("moved", True))
+                    refused = bool(data_obj.get("refused"))
+                    plan_by_id: dict[str, float] = {}
+                    executed_runs: list[tuple[str, str]] = []
+                    wait_final: dict[str, tuple[str | None, float | None]] = {}
+                    last_wait_key = "__default__"
+                    has_unproved_op = False
+                    call_obs_id: str | None = None
+                    call_obs_res: dict | None = None
+                    for c in calls:
+                        if not isinstance(c, dict):
+                            continue
+                        cop = c.get("op")
+                        cres = c.get("result") or {}
+                        cargs = c.get("args") or {}
+                        c_err = bool(c.get("error") or (isinstance(cres, dict) and cres.get("error")))
+                        if cop == "plan":
+                            d_val = cres.get("duration_s")
+                            if (
+                                not c_err
+                                and cres.get("state") in (None, "ready")
+                                and d_val is not None
+                                and not isinstance(d_val, bool)
+                                and math.isfinite(float(d_val))
+                                and float(d_val) >= 0.0
+                                and cres.get("plan_id")
+                            ):
+                                plan_by_id[str(cres["plan_id"])] = float(d_val)
+                        elif cop == "execute":
+                            cstate = cres.get("state")
+                            pid_raw = cargs.get("plan")
+                            if not c_err and pid_raw and cstate in ("queued", "done", "started", "running"):
+                                pid = str(pid_raw)
+                                wkey = str(cres.get("run_id") or pid)
+                                executed_runs.append((pid, wkey))
+                                last_wait_key = wkey
+                                if cstate == "done":
+                                    wait_final[wkey] = ("done", 1.0)
+                            elif cstate in ("rejected", "refused"):
+                                refused = True
+                            else:
+                                has_unproved_op = True
+                        elif cop == "wait":
+                            if c_err:
+                                has_unproved_op = True
+                            else:
+                                wkey = str(cres.get("run_id") or cargs.get("run") or cres.get("plan_id") or last_wait_key)
+                                prog_raw = cres.get("progress")
+                                if prog_raw is None:
+                                    prog_val: float | None = None
+                                elif isinstance(prog_raw, bool) or not isinstance(prog_raw, (int, float, np.number)) or not math.isfinite(float(prog_raw)):
+                                    has_unproved_op = True
+                                    prog_val = None
+                                else:
+                                    prog_val = float(prog_raw)
+                                wait_final[wkey] = (cres.get("state"), prog_val)
+                        elif cop in ("grip", "fingers", "hold"):
+                            # Real grip() omits duration_s; treat interval as unproved under legacy timing.
+                            has_unproved_op = True
+                        elif cop == "observe" and cres.get("observation_id"):
+                            call_obs_id = str(cres["observation_id"])
+                            call_obs_res = cres
+
+                    row_obs_id = row.get("observation_id")
+                    out_oid = call_obs_id or (str(row_obs_id) if row_obs_id else None)
+                    if out_oid is not None:
+                        is_new_obs = out_oid not in captured_obs_order
+                        if is_new_obs:
+                            captured_obs_order.append(out_oid)
+                            captured_obs_events.append((seq_int, out_oid))
+                        if req_ops.get(seq_int) == "execute" and (is_new_obs or call_obs_id == out_oid):
+                            exec_out_obs[seq_int] = out_oid
+                        cap_failed = bool(
+                            row.get("vision_error")
+                            or res_obj.get("vision_error")
+                            or data_obj.get("vision_error")
+                            or ("images" in row and not row.get("images"))
+                            or ("images" in res_obj and not res_obj.get("images"))
+                            or ("images" in data_obj and not data_obj.get("images"))
+                            or (
+                                call_obs_res is not None
+                                and (
+                                    call_obs_res.get("vision_error")
+                                    or ("images" in call_obs_res and not call_obs_res.get("images"))
+                                )
+                            )
+                        )
+                        if is_new_obs and cap_failed:
+                            failed_obs_ids.add(out_oid)
+                        _load_session_obs_frame(out_oid)
+                        if "obs_frame" in row:
+                            rf = row["obs_frame"]
+                            if not isinstance(rf, bool) and isinstance(rf, (int, np.integer)) and 0 <= int(rf) < n:
+                                broker_obs_frames.setdefault(out_oid, int(rf))
+                            else:
+                                broker_obs_frames.setdefault(out_oid, None)
+                        if "obs_time" in row:
+                            rt = row["obs_time"]
+                            if not isinstance(rt, bool) and isinstance(rt, (int, float, np.number)) and math.isfinite(float(rt)):
+                                broker_obs_times.setdefault(out_oid, float(rt))
+                            else:
+                                broker_obs_times.setdefault(out_oid, None)
+
+                    all_runs_done = bool(executed_runs) and all(
+                        pid in plan_by_id
+                        and wkey in wait_final
+                        and wait_final[wkey][0] == "done"
+                        and (wait_final[wkey][1] is None or wait_final[wkey][1] >= 0.999)
+                        for pid, wkey in executed_runs
+                    )
+                    if not executed_runs and not has_unproved_op and (refused or not exec_moved[seq_int]):
+                        exec_durs[seq_int] = 0.0
+                    elif has_unproved_op:
+                        exec_durs[seq_int] = None
+                    elif all_runs_done:
+                        exec_durs[seq_int] = sum(plan_by_id[pid] for pid, _wkey in executed_runs)
+                    else:
+                        exec_durs[seq_int] = None
+
+    for _seq, obs_in, _req_body in exec_requests:
+        if obs_in:
+            _load_session_obs_frame(obs_in)
+
+    has_session_frames = (session_obs_dir is not None) or bool(session_obs_frames)
+    has_broker_frames = (not has_session_frames) and bool(broker_obs_frames or broker_obs_times)
+    has_immutable_frames = has_session_frames or has_broker_frames
+    obs_frames_map = None if has_immutable_frames else (meta.get("obs_frames") if isinstance(meta.get("obs_frames"), dict) else None)
+    obs_times_map = None if has_immutable_frames else (meta.get("obs_times") if isinstance(meta.get("obs_times"), dict) else None)
+    obs_alignment_available = has_immutable_frames or (obs_frames_map is not None) or (obs_times_map is not None)
+
+    def _resolve_obs_orig_idx(oid: str | None) -> int | None:
+        if not oid:
+            return None
+        if has_session_frames:
+            return session_obs_frames.get(oid)
+        if has_broker_frames:
+            if oid in broker_obs_frames:
+                return broker_obs_frames[oid]
+            if oid in broker_obs_times and time_valid and not stalled_clock:
+                tv = broker_obs_times[oid]
+                if tv is None or tv < float(orig_time[0]) - 0.15 or tv > float(orig_time[-1]) + 0.15:
+                    return None
+                return int(np.clip(np.searchsorted(orig_time, tv, side="left"), 0, n - 1))
+            return None
+        if obs_frames_map is not None and oid in obs_frames_map:
+            raw_i = obs_frames_map[oid]
+            if isinstance(raw_i, bool) or not isinstance(raw_i, (int, np.integer)):
+                return None
+            iv = int(raw_i)
+            return iv if 0 <= iv < n else None
+        if obs_times_map is not None and oid in obs_times_map and time_valid and not stalled_clock:
+            raw_t = obs_times_map[oid]
+            if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float, np.number)):
+                return None
+            tv = float(raw_t)
+            if not math.isfinite(tv) or tv < float(orig_time[0]) - 0.15 or tv > float(orig_time[-1]) + 0.15:
+                return None
+            return int(np.clip(np.searchsorted(orig_time, tv, side="left"), 0, n - 1))
+        return None
+
+    def _obs_is_visible(oid: str | None) -> bool:
+        if not oid or oid in failed_obs_ids:
+            return False
+        oi = _resolve_obs_orig_idx(oid)
+        return oi is not None and _vis_at_orig(oi)
+
+    ordered_obs_ids: list[str] = list(captured_obs_order)
+    for _seq, obs_in, _req_body in exec_requests:
+        if obs_in and obs_in not in ordered_obs_ids:
+            ordered_obs_ids.append(obs_in)
+
+    # Require a valid visible captured observation whenever observation capture alignment is present.
+    first_visible_idx: int | None = None
+    first_visible_seq: int | None = None
+    if obs_alignment_available:
+        for seq_c, oid in captured_obs_events:
+            if _obs_is_visible(oid):
+                first_visible_seq = int(seq_c)
+                break
+        for oid in ordered_obs_ids:
+            if _obs_is_visible(oid):
+                oi = _resolve_obs_orig_idx(oid)
+                assert oi is not None
+                first_visible_idx = int(oi)
+                break
+    elif n_eff > 1:
+        stride_20hz = max(1, int(round(FPS / 20)))
+        scan_indices = sorted(set(list(range(stride_20hz, n_eff, stride_20hz)) + [n_eff - 1]))
+        for idx in scan_indices:
+            orig_i = int(keep_indices[idx])
+            if _vis_at_orig(orig_i):
+                first_visible_idx = orig_i
+                break
+
+    # Started out-of-FOV: enforce strict causal prefix discipline
+    end_orig = int(first_visible_idx) if first_visible_idx is not None else (n - 1)
+    if time_valid and not stalled_clock and n_eff >= 2:
+        total_dur_s = max(0.0, float(t_eff[-1] - t_eff[0]))
+        pre_lockon_s = max(0.0, float(orig_time[end_orig] - orig_time[0]))
+    else:
+        total_dur_s = 0.0
+        pre_lockon_s = 0.0
+    pre_lockon_ratio = (pre_lockon_s / total_dur_s) if (first_visible_idx is not None and total_dur_s > 1e-6) else 1.0
+
+    causal_violations: list[str] = []
+
+    def _add_violation(code: str) -> None:
+        if code not in causal_violations:
+            causal_violations.append(code)
+
+    if conflicting_sweep_dir:
+        _add_violation("v_causal:conflicting_sweep_dir")
+    if not allow_sweep:
+        _add_violation("v_causal:out_of_fov_disallowed")
+    if first_visible_idx is None:
+        _add_violation("v_causal:no_landmark_lockon")
+    if stalled_clock or total_dur_s <= 1e-6:
+        _add_violation("v_causal:stalled_or_nonmonotonic_clock")
+
+    def _check_physics_span(q_span: np.ndarray) -> tuple[int, float, float]:
+        obs_dir = 0
+        net_dyaw = 0.0
+        max_disp = 0.0
+        if not _has_floating_base(model) or len(q_span) == 0:
+            return obs_dir, net_dyaw, max_disp
+        root_q, _ = _root_addresses(model)
+        xy = q_span[:, root_q : root_q + 2]
+        max_disp = float(np.max(np.linalg.norm(xy - xy[0], axis=1)))
+        if max_disp > 0.25:
+            _add_violation("v_causal:blind_translation_before_lockon")
+        quats = q_span[:, root_q + 3 : root_q + 7]
+        if len(quats) >= 2 and np.all(np.linalg.norm(quats, axis=1) > 1e-6):
+            mats = Rotation.from_quat(quats, scalar_first=True).as_matrix()
+            raw_yaw = np.arctan2(mats[:, 1, 0], mats[:, 0, 0])
+            unwrapped_deg = np.degrees(np.unwrap(raw_yaw))
+            dyaw_deg = unwrapped_deg - unwrapped_deg[0]
+            net_dyaw = float(dyaw_deg[-1])
+            cross = np.where(np.abs(dyaw_deg) >= 12.0)[0]
+            if len(cross) > 0:
+                obs_dir = 1 if float(dyaw_deg[int(cross[0])]) > 0.0 else -1
+            signed = dyaw_deg * float(sweep_dir)
+            running_peak = np.maximum.accumulate(signed)
+            if float(np.min(signed - running_peak)) < -12.0:
+                _add_violation("v_causal:physics_wrong_way_turn")
+        return obs_dir, net_dyaw, max_disp
+
+    observed_turn_dir, net_pre_lockon_dyaw_deg, max_xy_disp_m = _check_physics_span(qpos_log[: end_orig + 1])
+
+    first_turn_deg: float | None = None
+    first_walk_target: list[float] | None = None
+
+    def _record_and_check_yaw(raw_deg: object) -> None:
+        nonlocal first_turn_deg
+        if raw_deg is None:
+            return
+        if isinstance(raw_deg, bool) or not isinstance(raw_deg, (int, float, np.number)):
+            _add_violation("v_causal:privileged_turn_direction")
+            return
+        deg = float(raw_deg)
+        if not math.isfinite(deg):
+            _add_violation("v_causal:privileged_turn_direction")
+            return
+        if first_turn_deg is None and abs(deg) > 5.0:
+            first_turn_deg = round(deg, 2)
+        if abs(deg) > 1.0 and (deg * float(sweep_dir) < 0.0):
+            _add_violation("v_causal:privileged_turn_direction")
+
+    def _audit_blind_request(req_body: dict) -> None:
+        nonlocal first_walk_target
+        walk = req_body.get("walk")
+        if isinstance(walk, dict):
+            footsteps = walk.get("footsteps")
+            if footsteps:
+                _add_violation("v_causal:blind_footsteps_before_lockon")
+                if isinstance(footsteps, (list, tuple)):
+                    for fs in footsteps:
+                        if isinstance(fs, dict):
+                            _record_and_check_yaw(fs.get("root_yaw_deg"))
+            _record_and_check_yaw(walk.get("turn_deg"))
+            wt = walk.get("target")
+            if wt is not None:
+                if not isinstance(wt, (list, tuple)) or len(wt) < 2:
+                    _add_violation("v_causal:blind_translation_before_lockon")
+                else:
+                    wx_r, wy_r = wt[0], wt[1]
+                    if (
+                        isinstance(wx_r, bool)
+                        or isinstance(wy_r, bool)
+                        or not isinstance(wx_r, (int, float, np.number))
+                        or not isinstance(wy_r, (int, float, np.number))
+                    ):
+                        _add_violation("v_causal:blind_translation_before_lockon")
+                    else:
+                        wx, wy = float(wx_r), float(wy_r)
+                        if not (math.isfinite(wx) and math.isfinite(wy)):
+                            _add_violation("v_causal:blind_translation_before_lockon")
+                        else:
+                            if first_walk_target is None:
+                                first_walk_target = [round(wx, 4), round(wy, 4)]
+                            if math.hypot(wx, wy) > 1e-3:
+                                _add_violation("v_causal:blind_translation_before_lockon")
+        torso = req_body.get("torso")
+        if isinstance(torso, dict):
+            _record_and_check_yaw(torso.get("yaw_deg"))
+            _record_and_check_yaw(torso.get("turn_deg"))
+
+    request_alignment = "none"
+    if obs_alignment_available and exec_requests:
+        request_alignment = "camera_frame" if has_session_frames else "obs_frames"
+        for req_i, (seq, obs_in, req_body) in enumerate(exec_requests):
+            if first_visible_seq is not None and seq is not None and seq > first_visible_seq:
+                # End blind-prefix audit once an earlier captured observation confirmed visibility.
+                break
+            obs_idx = _resolve_obs_orig_idx(obs_in)
+            if obs_idx is None:
+                request_alignment = "unknown"
+                _add_violation("v_causal:unaligned_request_observation")
+                _audit_blind_request(req_body)
+                continue
+            if _obs_is_visible(obs_in):
+                break
+            _audit_blind_request(req_body)
+            out_oid = exec_out_obs.get(seq) if seq is not None else None
+            if out_oid is not None:
+                out_idx = _resolve_obs_orig_idx(out_oid)
+                if out_idx is None or out_idx < obs_idx:
+                    request_alignment = "unknown"
+                    _add_violation("v_causal:unaligned_request_observation")
+                    span_hi = n - 1
+                else:
+                    span_hi = out_idx
+            elif has_immutable_frames and (seq is None or exec_moved.get(seq, True)):
+                request_alignment = "unknown"
+                _add_violation("v_causal:unaligned_request_observation")
+                span_hi = n - 1
+            else:
+                next_idx = (
+                    _resolve_obs_orig_idx(exec_requests[req_i + 1][1]) if (req_i + 1 < len(exec_requests)) else None
+                )
+                span_hi = next_idx if (next_idx is not None and next_idx >= obs_idx) else (n - 1)
+            if span_hi > end_orig:
+                _check_physics_span(qpos_log[obs_idx : span_hi + 1])
+    elif exec_requests:
+        request_alignment = "legacy_executed_plan_time"
+        cum_sim_s = 0.0
+        lockon_limit_s = pre_lockon_s if first_visible_idx is not None else float("inf")
+        for req_i, (seq, _obs_in, req_body) in enumerate(exec_requests):
+            if cum_sim_s < lockon_limit_s - 1e-6 or (req_i == 0 and cum_sim_s == 0.0):
+                _audit_blind_request(req_body)
+            else:
+                break
+            dur = exec_durs.get(seq) if seq is not None else None
+            if dur is None:
+                request_alignment = "unknown"
+                _add_violation("v_causal:unaligned_request_observation")
+                break
+            cum_sim_s += dur
+
+    if first_visible_idx is not None and total_dur_s > 1e-6 and pre_lockon_ratio > max_pre_lockon_ratio:
+        _add_violation("v_causal:excessive_pre_lockon_ratio")
+
+    sign_matches_oracle: bool | None = None
+    if observed_turn_dir != 0 and abs(initial_bearing_deg) > 1e-6:
+        sign_matches_oracle = bool(observed_turn_dir * initial_bearing_deg > 0.0)
+    elif first_turn_deg is not None and abs(first_turn_deg) > 5.0 and abs(initial_bearing_deg) > 1e-6:
+        sign_matches_oracle = bool(first_turn_deg * initial_bearing_deg > 0.0)
+
+    v_causal = {
+        "passed": len(causal_violations) == 0,
+        "started_out_of_fov": True,
+        "first_visible_idx": first_visible_idx,
+        "pre_lockon_s": round(pre_lockon_s, 3),
+        "pre_lockon_ratio": round(pre_lockon_ratio, 4),
+        "sweep_dir": sweep_dir,
+        "observed_turn_dir": int(observed_turn_dir),
+        "net_pre_lockon_dyaw_deg": round(net_pre_lockon_dyaw_deg, 2),
+        "max_pre_lockon_xy_disp_m": round(max_xy_disp_m, 4),
+        "first_turn_deg": first_turn_deg,
+        "first_walk_target": first_walk_target,
+        "request_alignment": request_alignment,
+        "sign_matches_oracle_bearing": sign_matches_oracle,
+        "violations": causal_violations,
+    }
+    return v_semantic, v_causal
+
+
 def verify(
     sim_dir: Path,
     *,
@@ -1174,6 +1829,22 @@ def verify(
             "note": "target geom unresolved in scene.xml (fail-closed)",
             "stages": {},
         }
+        target_geom_set = None
+
+    # V_semantic & V_causal_prefix: initial instruction-pose compliance & causal blind-prefix discipline
+    v_semantic, v_causal_prefix = evaluate_semantic_and_causal_prefix(
+        model,
+        data,
+        qpos_log,
+        time,
+        target_gid,
+        target_geom_set,
+        cam_id,
+        spec,
+        episode_dir=episode_dir,
+        ep_meta=ep_meta,
+        sim_dir=sim_dir,
+    )
 
     # Provenance (4-field contract, fail-closed for Track 2 RUA SFT)
     provenance = _inspect_provenance(episode_dir, ep_meta)
@@ -1236,10 +1907,18 @@ def verify(
             failures.append("v_vis:target_not_visible_in_ego_camera")
     if not v_pace["passed"]:
         failures.append("v_pace:pacing_or_smoothness_failed")
+    if not v_semantic["passed"]:
+        for code in v_semantic.get("violations") or ["v_semantic:failed"]:
+            if code not in failures:
+                failures.append(code)
+    if not v_causal_prefix["passed"]:
+        for code in v_causal_prefix.get("violations") or ["v_causal:failed"]:
+            if code not in failures:
+                failures.append(code)
     if not v5["passed"]:
         failures.append("v5:robustness_failed")
 
-    passed_vla = bool(
+    passed_vla_pre_causal = bool(
         v0["passed"]
         and v1["passed"]
         and v2["passed"]
@@ -1248,6 +1927,7 @@ def verify(
         and v_pace["passed"]
         and v5["passed"]
     )
+    passed_vla = bool(passed_vla_pre_causal and v_semantic["passed"] and v_causal_prefix["passed"])
     passed_rua_sft = bool(
         passed_vla
         and v4["passed"]
@@ -1278,6 +1958,9 @@ def verify(
         "v5_robustness": v5,
         "v_vis": v_vis,
         "v_pace": v_pace,
+        "v_semantic": v_semantic,
+        "v_causal_prefix": v_causal_prefix,
+        "passed_vla_pre_causal": passed_vla_pre_causal,
         "passed_vla": passed_vla,
         "passed_rua_sft": passed_rua_sft,
         "eligible_dpo_negative": eligible_dpo_negative,

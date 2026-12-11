@@ -31,6 +31,7 @@ from urllib.parse import urlencode
 from wbc.coding.antigravity import agy_args, find_agy
 from wbc.coding.broker import RobotBroker
 from wbc.core.jsonhttp import request as http_request
+from wbc.dev.causal_dr import parse_strict_sweep_dir
 from wbc.dev.oracle import SceneOracle
 from wbc.dev.primitives import SemiPrivilegedEnv
 from wbc.dev.storyboard import Storyboard, format_failure_diagnostic, storyboard_from_task_spec
@@ -48,17 +49,28 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+_DR_PASSTHROUGH_KEYS = ("dr_bin", "mirror_abs_band", "mirror_group", "arc_side", "dr_bucket")
+CAUSAL_AUDIT_VERSION = 3
+
+
 def _job_fingerprint(job: dict) -> str:
     teacher_path = Path(job["teacher"]).resolve()
     teacher_sha = hashlib.sha256(teacher_path.read_bytes()).hexdigest() if teacher_path.is_file() else "missing"
+    job_sweep_dir = parse_strict_sweep_dir(job.get("sweep_dir"), label="job.sweep_dir")
     canonical = {
+        "causal_audit_version": CAUSAL_AUDIT_VERSION,
         "task": str(job["task"]),
         "teacher": str(teacher_path),
         "teacher_sha256": teacher_sha,
         "profile": str(job.get("profile", "g1_revo2_zedmini")),
         "seed": int(job.get("seed", 0)),
         "episode": int(job.get("episode", 0)),
+        "spawn_dx": float(job.get("spawn_dx", 0.0)),
+        "spawn_dy": float(job.get("spawn_dy", 0.0)),
         "spawn_yaw_deg": float(job.get("spawn_yaw_deg", 0.0)),
+        "dr_mode": job.get("dr_mode"),
+        "sweep_dir": job_sweep_dir,
+        "ignore_step_budget": bool(job.get("ignore_step_budget", False)),
         "max_calls": int(job.get("max_calls", 45)),
         "wall_seconds": float(job.get("wall_seconds", 160)),
         "run_robustness": bool(job.get("run_robustness", False)),
@@ -112,7 +124,13 @@ def run_teacher_episode(
     profile_name: str = "g1_revo2_zedmini",
     seed: int = 0,
     episode_idx: int = 0,
+    spawn_dx: float = 0.0,
+    spawn_dy: float = 0.0,
     spawn_yaw_deg: float = 0.0,
+    dr_mode: str | None = None,
+    sweep_dir: int | None = None,
+    ignore_step_budget: bool = False,
+    job_meta: dict | None = None,
     max_calls: int = 45,
     wall_seconds: float = 180.0,
     run_robustness: bool = False,
@@ -134,8 +152,15 @@ def run_teacher_episode(
         "camera": profile.camera,
         "paused": "1",
     }
+    if spawn_dx != 0.0:
+        q["spawn_dx"] = str(round(float(spawn_dx), 4))
+    if spawn_dy != 0.0:
+        q["spawn_dy"] = str(round(float(spawn_dy), 4))
     if spawn_yaw_deg != 0.0:
         q["spawn_yaw_deg"] = str(round(float(spawn_yaw_deg), 2))
+    if ignore_step_budget:
+        q["ignore_step_budget"] = "1"
+    req_sweep_dir = parse_strict_sweep_dir(sweep_dir, label=f"job.sweep_dir({task_id})")
     target = "sim://locomanilab?" + urlencode(q)
 
     record: dict = {
@@ -143,7 +168,12 @@ def run_teacher_episode(
         "benchmark_task": task_id,
         "seed": seed,
         "episode_idx": episode_idx,
+        "spawn_dx": float(spawn_dx),
+        "spawn_dy": float(spawn_dy),
         "spawn_yaw_deg": float(spawn_yaw_deg),
+        "dr_mode": dr_mode,
+        "sweep_dir": req_sweep_dir,
+        "ignore_step_budget": bool(ignore_step_budget),
         "is_recovery": bool(is_recovery or abs(spawn_yaw_deg) >= 30.0),
         "teacher_script": str(Path(teacher_path).resolve()),
         "profile": profile.name,
@@ -157,6 +187,10 @@ def run_teacher_episode(
         "started": time.time(),
         "target": target,
     }
+    if isinstance(job_meta, dict):
+        for k in _DR_PASSTHROUGH_KEYS:
+            if k in job_meta and job_meta[k] is not None:
+                record[k] = job_meta[k]
 
     session = None
     sim_dir: Path | None = None
@@ -184,10 +218,38 @@ def run_teacher_episode(
         if (sim_dir / "native_manifest.json").is_file():
             record["benchmark"] = json.loads((sim_dir / "native_manifest.json").read_text())
 
-        broker = RobotBroker(session, workspace, record_dir, max_calls=max_calls, public_workspace=str(workspace))
-        broker.deadline = started_mono + wall_seconds
+        dr_pol = dict(task_spec.dr_policy or {})
+        policy_sweep_dir = parse_strict_sweep_dir(
+            dr_pol.get("sweep_dir", 1), allow_none=False, label=f"dr_policy.sweep_dir({task_id})"
+        )
+        assert policy_sweep_dir is not None
+        req_sweep_dir = parse_strict_sweep_dir(sweep_dir, label=f"job.sweep_dir({task_id})")
+        if req_sweep_dir is not None and req_sweep_dir != policy_sweep_dir:
+            raise ValueError(
+                f"job sweep_dir={req_sweep_dir} conflicts with task policy sweep_dir={policy_sweep_dir} for {task_id}"
+            )
+        eff_sweep_dir = policy_sweep_dir
+        eff_landmark = str(dr_pol.get("approach_landmark", "target"))
+        eff_allow_sweep = False if dr_mode == "in_fov" else bool(dr_pol.get("allow_out_of_fov_sweep", True))
+        record["sweep_dir"] = eff_sweep_dir
+
         oracle = SceneOracle(sim_dir, hand_name=profile.hand, camera_profile=profile.camera)
-        env = SemiPrivilegedEnv(broker, oracle)
+        broker = RobotBroker(
+            session,
+            workspace,
+            record_dir,
+            max_calls=max_calls,
+            public_workspace=str(workspace),
+            frame_reader=oracle.current_stamp,
+        )
+        broker.deadline = started_mono + wall_seconds
+        env = SemiPrivilegedEnv(
+            broker,
+            oracle,
+            sweep_dir=eff_sweep_dir,
+            approach_landmark=eff_landmark,
+            allow_out_of_fov_sweep=eff_allow_sweep,
+        )
 
         out = teacher_fn(env, task_spec)
         record["teacher_output"] = out if isinstance(out, dict) else {"result": str(out)}
@@ -234,12 +296,23 @@ def run_teacher_episode(
                 (record_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
                 record["verdict_summary"] = {
                     "passed_vla": verdict["passed_vla"],
+                    "passed_vla_pre_causal": verdict.get("passed_vla_pre_causal", verdict["passed_vla"]),
                     "passed_rua_sft": verdict["passed_rua_sft"],
                     "v1_passed": verdict["v1_goal"]["passed"],
                     "v2_passed": verdict["v2_process"]["passed"],
                     "v3_passed": verdict["v3_safety"]["passed"],
                     "v_vis_passed": verdict["v_vis"]["passed"],
                     "v_pace_passed": verdict["v_pace"]["passed"],
+                    "v_semantic_passed": verdict["v_semantic"]["passed"],
+                    "v_causal_passed": verdict["v_causal_prefix"]["passed"],
+                    "started_out_of_fov": verdict["v_causal_prefix"].get("started_out_of_fov"),
+                    "pre_lockon_ratio": verdict["v_causal_prefix"].get("pre_lockon_ratio"),
+                    "observed_turn_dir": verdict["v_causal_prefix"].get("observed_turn_dir"),
+                    "first_turn_deg": verdict["v_causal_prefix"].get("first_turn_deg"),
+                    "request_alignment": verdict["v_causal_prefix"].get("request_alignment"),
+                    "initial_bearing_deg": verdict["v_semantic"].get("initial_bearing_deg"),
+                    "initial_landmark_visible": verdict["v_semantic"].get("initial_landmark_visible"),
+                    "exceeded_step_budget": bool((record.get("check") or {}).get("exceeded_step_budget", False)),
                     "v5_pass_rate": verdict["v5_robustness"].get("robust_pass_rate"),
                     "failure_reasons": verdict["failure_reasons"],
                 }
@@ -528,13 +601,26 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
     job_id = str(job["id"])
     job_dir = out_dir / "jobs" / job_id
     result_path = job_dir / "result.json"
+    job_sweep_dir = parse_strict_sweep_dir(job.get("sweep_dir"), label="job.sweep_dir")
     fp = _job_fingerprint(job)
+    dr_passthrough = {k: job[k] for k in _DR_PASSTHROUGH_KEYS if k in job and job[k] is not None}
     if job.get("_resume") and result_path.is_file():
         try:
             existing = json.loads(result_path.read_text())
         except Exception:
             existing = {}
         if existing.get("status") == "ok" and existing.get("fingerprint") == fp:
+            changed = False
+            for k in _DR_PASSTHROUGH_KEYS:
+                if k in dr_passthrough:
+                    if existing.get(k) != dr_passthrough[k]:
+                        existing[k] = dr_passthrough[k]
+                        changed = True
+                elif k in existing:
+                    del existing[k]
+                    changed = True
+            if changed:
+                _atomic_write_text(result_path, json.dumps(existing, indent=2) + "\n")
             existing["resumed"] = True
             return existing
 
@@ -556,6 +642,10 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
         str(job.get("seed", 0)),
         "--episode",
         str(job.get("episode", 0)),
+        "--spawn-dx",
+        str(job.get("spawn_dx", 0.0)),
+        "--spawn-dy",
+        str(job.get("spawn_dy", 0.0)),
         "--spawn-yaw-deg",
         str(job.get("spawn_yaw_deg", 0.0)),
         "--max-calls",
@@ -563,6 +653,14 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
         "--wall-seconds",
         str(job.get("wall_seconds", 160)),
     ]
+    if job.get("dr_mode") is not None:
+        cmd += ["--dr-mode", str(job["dr_mode"])]
+    if job_sweep_dir is not None:
+        cmd += ["--sweep-dir", str(job_sweep_dir)]
+    if job.get("ignore_step_budget"):
+        cmd.append("--ignore-step-budget")
+    if dr_passthrough:
+        cmd += ["--job-meta-json", json.dumps(dr_passthrough)]
     if job.get("run_robustness"):
         cmd.append("--run-robustness")
     if job.get("is_recovery"):
@@ -594,7 +692,14 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
                 "fingerprint": fp,
                 "task": job["task"],
                 "episode": job.get("episode", 0),
-                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "spawn_dx": float(job.get("spawn_dx", 0.0)),
+                "spawn_dy": float(job.get("spawn_dy", 0.0)),
+                "spawn_yaw_deg": float(job.get("spawn_yaw_deg", 0.0)),
+                "dr_mode": job.get("dr_mode"),
+                "sweep_dir": job_sweep_dir,
+                "causal_audit_version": CAUSAL_AUDIT_VERSION,
+                "ignore_step_budget": bool(job.get("ignore_step_budget", False)),
+                **dr_passthrough,
                 "status": "timeout",
                 "passed_vla": False,
                 "wall_s": round(time.monotonic() - started, 2),
@@ -619,7 +724,14 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
                 "fingerprint": fp,
                 "task": job["task"],
                 "episode": job.get("episode", 0),
-                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "spawn_dx": float(job.get("spawn_dx", 0.0)),
+                "spawn_dy": float(job.get("spawn_dy", 0.0)),
+                "spawn_yaw_deg": float(job.get("spawn_yaw_deg", 0.0)),
+                "dr_mode": job.get("dr_mode"),
+                "sweep_dir": job_sweep_dir,
+                "causal_audit_version": CAUSAL_AUDIT_VERSION,
+                "ignore_step_budget": bool(job.get("ignore_step_budget", False)),
+                **dr_passthrough,
                 "status": f"error_rc_{rc}",
                 "passed_vla": False,
                 "wall_s": round(time.monotonic() - started, 2),
@@ -639,9 +751,16 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
             res = {
                 "id": job_id,
                 "fingerprint": fp,
+                "causal_audit_version": CAUSAL_AUDIT_VERSION,
                 "task": job["task"],
                 "episode": job.get("episode", 0),
-                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "spawn_dx": float(job.get("spawn_dx", 0.0)),
+                "spawn_dy": float(job.get("spawn_dy", 0.0)),
+                "spawn_yaw_deg": float(job.get("spawn_yaw_deg", 0.0)),
+                "dr_mode": parsed.get("dr_mode", job.get("dr_mode")),
+                "sweep_dir": parsed.get("sweep_dir", job_sweep_dir),
+                "ignore_step_budget": bool(job.get("ignore_step_budget", False)),
+                **dr_passthrough,
                 "is_recovery": bool(parsed.get("is_recovery", False)),
                 "status": "infra_error",
                 "passed_vla": False,
@@ -655,18 +774,36 @@ def _run_expansion_job(job: dict, out_dir: Path, timeout_s: float) -> dict:
             res = {
                 "id": job_id,
                 "fingerprint": fp,
+                "causal_audit_version": CAUSAL_AUDIT_VERSION,
                 "task": job["task"],
                 "episode": job.get("episode", 0),
-                "spawn_yaw_deg": job.get("spawn_yaw_deg", 0.0),
+                "spawn_dx": float(job.get("spawn_dx", 0.0)),
+                "spawn_dy": float(job.get("spawn_dy", 0.0)),
+                "spawn_yaw_deg": float(job.get("spawn_yaw_deg", 0.0)),
+                "dr_mode": parsed.get("dr_mode", job.get("dr_mode")),
+                "sweep_dir": parsed.get("sweep_dir", job_sweep_dir),
+                "ignore_step_budget": bool(job.get("ignore_step_budget", False)),
+                **dr_passthrough,
                 "is_recovery": bool(parsed.get("is_recovery", False)),
                 "status": "ok",
                 "passed_vla": bool(vs.get("passed_vla")),
+                "passed_vla_pre_causal": bool(vs.get("passed_vla_pre_causal", vs.get("passed_vla"))),
                 "passed_rua_sft": bool(vs.get("passed_rua_sft")),
                 "v1_passed": bool(vs.get("v1_passed")),
                 "v2_passed": bool(vs.get("v2_passed")),
                 "v3_passed": bool(vs.get("v3_passed")),
                 "v_vis_passed": bool(vs.get("v_vis_passed")),
                 "v_pace_passed": bool(vs.get("v_pace_passed")),
+                "v_semantic_passed": vs.get("v_semantic_passed"),
+                "v_causal_passed": vs.get("v_causal_passed"),
+                "started_out_of_fov": vs.get("started_out_of_fov"),
+                "pre_lockon_ratio": vs.get("pre_lockon_ratio"),
+                "observed_turn_dir": vs.get("observed_turn_dir"),
+                "first_turn_deg": vs.get("first_turn_deg"),
+                "request_alignment": vs.get("request_alignment"),
+                "initial_bearing_deg": vs.get("initial_bearing_deg"),
+                "initial_landmark_visible": vs.get("initial_landmark_visible"),
+                "exceeded_step_budget": bool(vs.get("exceeded_step_budget", False)),
                 "v5_pass_rate": vs.get("v5_pass_rate"),
                 "failure_reasons": vs.get("failure_reasons", []),
                 "wall_s": parsed.get("wall_s", round(time.monotonic() - started, 2)),
@@ -759,7 +896,13 @@ def main() -> None:
     p1.add_argument("--profile", default="g1_revo2_zedmini")
     p1.add_argument("--seed", type=int, default=0)
     p1.add_argument("--episode", type=int, default=0)
+    p1.add_argument("--spawn-dx", type=float, default=0.0)
+    p1.add_argument("--spawn-dy", type=float, default=0.0)
     p1.add_argument("--spawn-yaw-deg", type=float, default=0.0)
+    p1.add_argument("--dr-mode", default=None)
+    p1.add_argument("--sweep-dir", type=int, default=None)
+    p1.add_argument("--ignore-step-budget", action="store_true")
+    p1.add_argument("--job-meta-json", default=None)
     p1.add_argument("--max-calls", type=int, default=45)
     p1.add_argument("--wall-seconds", type=float, default=180.0)
     p1.add_argument("--run-robustness", action="store_true")
@@ -784,6 +927,7 @@ def main() -> None:
 
     args = p.parse_args()
     if args.cmd == "run-one":
+        job_meta = json.loads(args.job_meta_json) if args.job_meta_json else None
         rec = run_teacher_episode(
             args.task,
             args.teacher,
@@ -791,7 +935,13 @@ def main() -> None:
             profile_name=args.profile,
             seed=args.seed,
             episode_idx=args.episode,
+            spawn_dx=args.spawn_dx,
+            spawn_dy=args.spawn_dy,
             spawn_yaw_deg=args.spawn_yaw_deg,
+            dr_mode=args.dr_mode,
+            sweep_dir=args.sweep_dir,
+            ignore_step_budget=args.ignore_step_budget,
+            job_meta=job_meta,
             max_calls=args.max_calls,
             wall_seconds=args.wall_seconds,
             run_robustness=args.run_robustness,

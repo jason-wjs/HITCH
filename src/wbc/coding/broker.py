@@ -14,6 +14,8 @@ import os
 import stat
 import threading
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 
@@ -23,7 +25,14 @@ from wbc.agent.tools import Tools
 
 class RobotBroker:
     def __init__(
-        self, session: str, workspace: Path, record_dir: Path, max_calls: int = 60, *, public_workspace="/workspace"
+        self,
+        session: str,
+        workspace: Path,
+        record_dir: Path,
+        max_calls: int = 60,
+        *,
+        public_workspace="/workspace",
+        frame_reader: Callable[[], tuple[int, float]] | None = None,
     ):
         self.workspace = Path(workspace).resolve()
         self.record_dir = Path(record_dir).resolve()
@@ -41,6 +50,7 @@ class RobotBroker:
         self._observation: dict | None = None
         self._image_paths: dict[str, str] = {}
         self._sequence = 0
+        self._frame_reader = frame_reader
         self._lock = threading.Lock()
         self.provenance: dict[str, str | None] = {
             "turn_actor": None,
@@ -108,6 +118,7 @@ class RobotBroker:
             started = time.monotonic()
             try:
                 op, args = self._validate(payload)
+                prev_seen = self.tools.seen
                 if op == "observe":
                     self.calls += 1
                     result = self.tools.observe()
@@ -115,14 +126,34 @@ class RobotBroker:
                     if op != "finish":
                         self.calls += 1
                     result = self.tools.run(ToolCall(f"robot-{sequence}", op, json.dumps(args, allow_nan=False)))
-                self._record(
-                    {
-                        "event": "result",
-                        "sequence": sequence,
-                        "seconds": time.monotonic() - started,
-                        "result": asdict(result),
-                    }
+                calls_list = (result.data or {}).get("calls", ())
+                new_seen = self.tools.seen
+                obs_captured = bool(new_seen) and (
+                    new_seen != prev_seen
+                    or any(
+                        isinstance(c, dict)
+                        and c.get("op") == "observe"
+                        and (c.get("result") or {}).get("observation_id") not in (None, "", prev_seen)
+                        for c in calls_list
+                    )
                 )
+                rec_entry: dict = {
+                    "event": "result",
+                    "sequence": sequence,
+                    "seconds": time.monotonic() - started,
+                    "result": asdict(result),
+                }
+                if obs_captured:
+                    rec_entry["observation_id"] = str(new_seen)
+                    if self._frame_reader is not None:
+                        with suppress(Exception):
+                            sf, st = self._frame_reader()
+                            sf_i = int(sf)
+                            if sf_i >= 0:
+                                # FrameRing frame F maps to 0-based physics_log row F - 1 for F > 0.
+                                rec_entry["obs_frame"] = sf_i - 1 if sf_i > 0 else 0
+                                rec_entry["obs_time"] = float(st)
+                self._record(rec_entry)
                 for call in (result.data or {}).get("calls", ()):
                     if call["op"] == "observe" and call.get("result") is not None:
                         self._observation = call["result"]

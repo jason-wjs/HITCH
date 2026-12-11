@@ -18,6 +18,8 @@ class Bridge(MujocoBridge):
             self.directory,
             seed=self.args.seed,
             episode=getattr(self.args, "episode", 0),
+            spawn_dx=getattr(self.args, "spawn_dx", 0.0),
+            spawn_dy=getattr(self.args, "spawn_dy", 0.0),
             spawn_yaw_deg=getattr(self.args, "spawn_yaw_deg", 0.0),
             ignore_step_budget=getattr(self.args, "ignore_step_budget", False),
         )
@@ -67,6 +69,8 @@ def main() -> None:
     parser.add_argument("--benchmark-task", required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--episode", type=int, default=0)
+    parser.add_argument("--spawn-dx", type=float, default=0.0)
+    parser.add_argument("--spawn-dy", type=float, default=0.0)
     parser.add_argument("--spawn-yaw-deg", type=float, default=0.0)
     parser.add_argument("--paused", action="store_true")
     parser.add_argument("--ignore-step-budget", action="store_true")
